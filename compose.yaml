@@ -9,4 +9,3 @@ services:
       - ./.aws:/root/.aws:ro
     env_file:
       - .env
-

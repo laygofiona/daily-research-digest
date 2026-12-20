@@ -19,6 +19,7 @@ from pypdf import PdfReader
 
 from pipeline.database import get_connection, save_to_db, update_row_db
 from pipeline.logging_config import configure_logging
+from llm.config import get_model
 from pipeline.models import (
     DailyRun,
     Newsletter,
@@ -133,7 +134,7 @@ def _select_top_papers(papers, papers_per_digest, user_intention, keywords):
 
     try:
         agent = Agent(
-            "openai:gpt-5-nano",
+            get_model(),
             output_type=SelectedPaperIDs,
             system_prompt=(
                 "You are an expert research assistant and teacher. Analyze the "
@@ -260,7 +261,7 @@ class LLMClient:
         # Initializing summarizer agent
         try:
             agent = Agent(
-                "openai:gpt-5-nano",
+                get_model(),
                 output_type=PaperSummary,
                 system_prompt=(
                     "You are an expert research assistant and teacher. Analyze and "
@@ -338,7 +339,7 @@ class LLMClient:
         # initialize newsletter agent
         try:
             agent = Agent(
-                "openai:gpt-5-nano",
+                get_model(),
                 output_type=NewsletterContent,
                 deps_type=PapersContext,
                 system_prompt="You are a marketer, writer, and scientific researcher. "
@@ -422,7 +423,7 @@ class LLMClient:
         # initialize newsletter agent
         try:
             agent = Agent(
-                "openai:gpt-5-nano",
+                get_model(),
                 output_type=PodcastEpisodeContent,
                 deps_type=PapersContext,
                 system_prompt="You are a podcaster, writer, and scientific researcher for "
