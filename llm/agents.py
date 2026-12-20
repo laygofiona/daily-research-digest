@@ -17,6 +17,7 @@ from dotenv import load_dotenv
 from pydantic_ai import Agent
 from pypdf import PdfReader
 
+from errors import StageError
 from pipeline.database import get_connection, save_to_db, update_row_db
 from pipeline.logging_config import configure_logging
 from llm.config import get_model
@@ -374,6 +375,12 @@ class LLMClient:
                 "newsletter agent: %s",
                 e,
             )
+        
+        # check if title and  body are None before proceeding
+        if title is None:
+            raise StageError("generate_newsletter_content", "Failed to generate newsletter content: title is None")
+        if body is None:
+            raise StageError("generate_newsletter_content", "Failed to generate newsletter content: body is None")
 
         # generating ID
         now = datetime.now()
@@ -445,6 +452,8 @@ class LLMClient:
 
         # Generate title and script via Pydantic AI and Open AI API
         title = None
+        body = None
+        description = None
         try:
             result = agent.run_sync(
                 f"Here are the papers to summarize:\n{json.dumps(formatted_papers, indent=2)}\n\n"
@@ -463,6 +472,14 @@ class LLMClient:
                 "writer agent: %s",
                 e,
             )
+        
+        # check if title, body, and description are None before proceeding
+        if title is None:
+            raise StageError("generate_podcast_script", "Failed to generate podcast content: title is None")
+        if body is None:
+            raise StageError("generate_podcast_script", "Failed to generate podcast content: body is None")
+        if description is None:
+            raise StageError("generate_podcast_script", "Failed to generate podcast content: description is None")
 
         # generating ID
         now = datetime.now()
