@@ -31,7 +31,7 @@ from pipeline.database import get_connection, init_db, update_row_db
 from pipeline.errors import StageError
 from pipeline.logging_config import configure_logging
 from pipeline.models import Paper, Preferences, StatusEnum
-from pipeline.utils import get_id, get_papers
+from pipeline.utils import finish_daily_run, get_id, get_papers
 
 WAIT_TIME = 5  # seconds
 
@@ -156,7 +156,11 @@ def generate_newsletter_html(dailyrun_id):
     """Render the newsletter HTML for a given dailyrun_id."""
     # Get the papers associated with dailyrun_id
     # returns a list of dicts, each dict representing a paper with keys matching the Paper model
-    papers_processed = get_papers(dailyrun_id=dailyrun_id)
+    try:
+        papers_processed = get_papers(dailyrun_id=dailyrun_id)
+    except sqlite3.Error as e:
+        logging.error("Exception on generate_newsletter_html(): Loading papers: %s", e)
+        return None
 
     # Decode the JSON-string authors/categories columns into lists for the template
     for p in papers_processed:
@@ -766,42 +770,6 @@ def upload_rss_to_s3(feed_path):
     return RSS_FEED_URL
 
 
-def _finish_daily_run(dailyrun_id, status, error_message=None):
-    """Record the final status, completion time and error message on the dailyRun row."""
-    if dailyrun_id is None:
-        logging.error(
-            "Run failed before a dailyRun row was created; status %s not recorded.",
-            status.value,
-        )
-        return
-    try:
-        update_row_db(
-            col_name="completed_at",
-            new_value=datetime.datetime.now().isoformat(),
-            row_id=dailyrun_id,
-            table_name="dailyRun",
-        )
-        update_row_db(
-            col_name="status",
-            new_value=status.value,
-            row_id=dailyrun_id,
-            table_name="dailyRun",
-        )
-        if error_message:
-            update_row_db(
-                col_name="error_message",
-                new_value=error_message,
-                row_id=dailyrun_id,
-                table_name="dailyRun",
-            )
-    except (sqlite3.Error, ValueError) as e:
-        logging.error(
-            "Exception on _finish_daily_run(): Failed to update dailyRun %s: %s",
-            dailyrun_id,
-            e,
-        )
-
-
 def _publish_podcast(dailyrun_id):
     """Build, upload and publish today's podcast episode.
 
@@ -850,9 +818,92 @@ def _publish_podcast(dailyrun_id):
     return None
 
 
+def _summarize_papers(dailyrun_id, preferences):
+    """Summarize the run's papers. Returns a failure description, or None."""
+    logging.info(
+        "Summarizing papers to populate ai_summary and ai_why_relevant fields ..."
+    )
+    failed_papers = LLMClient.summarize_papers(
+        dailyrun_id, preferences.user_intention, preferences.tone
+    )
+    if failed_papers is None:
+        return "papers: summarization step could not run"
+    if failed_papers > 0:
+        return f"papers: {failed_papers} failed to summarize"
+    return None
+
+
+def _generate_podcast_script(dailyrun_id, preferences):
+    """Generate the podcast script. Returns a failure description, or None.
+
+    A script failure only loses today's podcast, so it is not fatal to the run.
+    """
+    logging.info("Generating podcast script...")
+    try:
+        LLMClient.generate_podcast_script(
+            dailyrun_id, preferences.tone, preferences.user_intention
+        )
+    except StageError as e:
+        logging.error("Exception on main(): %s", e)
+        return f"podcast: script generation failed ({e.reason})"
+    return None
+
+
+def _send_newsletter(dailyrun_id):
+    """Render and email the newsletter. Returns a failure description, or None."""
+    logging.info("Sending newsletter...")
+    # use existing newsletter template for html, deterministic
+    newsletter_html = generate_newsletter_html(dailyrun_id)
+    newsletter_id = get_id(id_type="newsletter", dailyrun_id=dailyrun_id)
+    if not newsletter_html:
+        return "newsletter: failed to render HTML"
+    # send the newsletter via SMTP and record the send time in the database
+    if not email_newsletter(
+        newsletter_html,
+        os.getenv("SENDER_EMAIL"),
+        os.getenv("RECEIVER_EMAIL"),
+        newsletter_id,
+    ):
+        return "newsletter: failed to send email"
+    logging.info("Newsletter sent to %s...", os.getenv("RECEIVER_EMAIL"))
+    return None
+
+
+def _publish_digest(dailyrun_id, preferences, failures):
+    """Summarize the papers, then produce and send the newsletter and podcast.
+
+    Non-fatal step failures are appended to failures (so main() still has them if
+    a later step raises); a StageError from newsletter content generation is fatal
+    and propagates.
+    """
+    summarize_failure = _summarize_papers(dailyrun_id, preferences)
+    if summarize_failure:
+        failures.append(summarize_failure)
+
+    logging.info("Generating newsletter content...")
+    LLMClient.generate_newsletter_content(
+        dailyrun_id, preferences.tone, preferences.user_intention
+    )
+
+    script_failure = _generate_podcast_script(dailyrun_id, preferences)
+    if script_failure:
+        failures.append(script_failure)
+
+    newsletter_failure = _send_newsletter(dailyrun_id)
+    if newsletter_failure:
+        failures.append(newsletter_failure)
+
+    # without a script there is no episode to build, so skip publishing
+    if not script_failure:
+        podcast_failure = _publish_podcast(dailyrun_id)
+        if podcast_failure:
+            failures.append(podcast_failure)
+
+
 def main():
     """Run the full daily pipeline: fetch, filter, summarize, and publish."""
     dailyrun_id = None
+    started_at = datetime.datetime.now()
     # steps that failed without raising; any entry makes the run PARTIAL
     failures: list[str] = []
     status = StatusEnum.FAILED
@@ -881,65 +932,25 @@ def main():
             preferences.papers_per_digest,
             preferences.user_intention,
         )
+        selected_papers = get_papers(dailyrun_id)
         logging.info(
-            "Papers filtered! Only %s were selected with user intention of %s",
+            "Papers filtered! %s of up to %s were selected with user intention of %s",
+            len(selected_papers),
             preferences.papers_per_digest,
             preferences.user_intention,
         )
 
-        # SUMMARIZE PAPERS
-        logging.info(
-            "Summarizing papers to populate ai_summary and ai_why_relevant fields ..."
-        )
-        failed_papers = LLMClient.summarize_papers(
-            preferences.user_intention, preferences.tone
-        )
-        if failed_papers is None:
-            failures.append("papers: summarization step could not run")
-        elif failed_papers > 0:
-            failures.append(f"papers: {failed_papers} failed to summarize")
-
-        # GENERATE NEWSLETTER CONTENT
-        logging.info("Generating newsletter content...")
-        LLMClient.generate_newsletter_content(
-            dailyrun_id, preferences.tone, preferences.user_intention
-        )
-
-        # GENERATE PODCAST SCRIPT
-        # a script failure only loses today's podcast, so the run continues as PARTIAL
-        logging.info("Generating podcast script...")
-        podcast_script_ok = True
-        try:
-            LLMClient.generate_podcast_script(
-                dailyrun_id, preferences.tone, preferences.user_intention
+        # nothing new to report: finish the run without sending an email or podcast
+        # (the finally block records the status)
+        if not selected_papers:
+            logging.info(
+                "No new papers selected today; skipping newsletter and podcast."
             )
-        except StageError as e:
-            logging.error("Exception on main(): %s", e)
-            failures.append(f"podcast: script generation failed ({e.reason})")
-            podcast_script_ok = False
+            status = StatusEnum.SUCCESS
+            error_message = "no new papers"
+            return
 
-        logging.info("Sending newsletter...")
-        # use existing newsletter template for html, deterministic
-        newsletter_html = generate_newsletter_html(dailyrun_id)
-        newsletter_id = get_id(id_type="newsletter", dailyrun_id=dailyrun_id)
-        if not newsletter_html:
-            failures.append("newsletter: failed to render HTML")
-        # send the newsletter via SMTP and record the send time in the database
-        elif email_newsletter(
-            newsletter_html,
-            os.getenv("SENDER_EMAIL"),
-            os.getenv("RECEIVER_EMAIL"),
-            newsletter_id,
-        ):
-            logging.info("Newsletter sent to %s...", os.getenv("RECEIVER_EMAIL"))
-        else:
-            failures.append("newsletter: failed to send email")
-
-        # without a script there is no episode to build, so skip publishing
-        if podcast_script_ok:
-            podcast_failure = _publish_podcast(dailyrun_id)
-            if podcast_failure:
-                failures.append(podcast_failure)
+        _publish_digest(dailyrun_id, preferences, failures)
 
         if failures:
             status = StatusEnum.PARTIAL
@@ -954,7 +965,7 @@ def main():
         if failures:
             error_message += " (earlier failures: " + "; ".join(failures) + ")"
     finally:
-        _finish_daily_run(dailyrun_id, status, error_message)
+        finish_daily_run(dailyrun_id, status, started_at, error_message)
         logging.info("Daily pipeline completed with status %s.", status.value)
 
 

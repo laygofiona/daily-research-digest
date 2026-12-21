@@ -6,6 +6,10 @@ logic: each runs against a fresh SQLite database in a temp directory, with the
 LLM, SMTP, S3 and arXiv calls replaced by mocks.
 """
 
+# The unit tests deliberately exercise private helpers such as _select_top_papers
+# and _publish_podcast.
+# pylint: disable=protected-access
+
 import datetime
 import json
 import os
@@ -22,9 +26,9 @@ from botocore.exceptions import ClientError, NoCredentialsError
 from openai import OpenAI, OpenAIError
 from dotenv import load_dotenv
 
-import llm.agents as agents
-import pipeline.main as main_mod
-import pipeline.utils as utils
+from llm import agents
+from pipeline import main as main_mod
+from pipeline import utils
 from pipeline.database import init_db, save_to_db
 from pipeline.errors import StageError
 from pipeline.models import DailyRun, Paper, Preferences, StatusEnum
@@ -101,8 +105,8 @@ def test_env_file_has_required_keys():
 RUN_ID = "20261221120000_abcd"
 
 
-@pytest.fixture
-def db(tmp_path, monkeypatch):
+@pytest.fixture(name="db")
+def fixture_db(tmp_path, monkeypatch):
     """Run the test inside tmp_path so every helper's default "app.db" is a fresh DB."""
     monkeypatch.chdir(tmp_path)
     init_db()
@@ -181,7 +185,8 @@ def test_generate_time_id_format_and_uniqueness():
         assert re.fullmatch(r"\d{14}_[0-9a-f]{4}", run_id)
 
 
-def test_get_papers_returns_only_the_runs_papers(db):
+@pytest.mark.usefixtures("db")
+def test_get_papers_returns_only_the_runs_papers():
     """get_papers loads the papers listed on the dailyRun row, not other papers."""
     create_run(paper_ids=["p1", "p2"])
     save_to_db(make_paper("other"), "papers")
@@ -192,7 +197,8 @@ def test_get_papers_returns_only_the_runs_papers(db):
     assert all(isinstance(p, dict) for p in papers)
 
 
-def test_get_papers_returns_empty_list_for_run_without_papers(db):
+@pytest.mark.usefixtures("db")
+def test_get_papers_returns_empty_list_for_run_without_papers():
     """A run with no selected papers is not an error."""
     create_run(paper_ids=[])
     assert utils.get_papers(RUN_ID) == []
@@ -244,7 +250,8 @@ def test_summarize_papers_counts_failures_and_writes_successes(db, monkeypatch):
     assert summaries == {"p1": "short summary", "p2": None, "not-selected": None}
 
 
-def test_summarize_papers_returns_zero_when_no_papers(db, monkeypatch):
+@pytest.mark.usefixtures("db")
+def test_summarize_papers_returns_zero_when_no_papers(monkeypatch):
     """No selected papers means nothing failed and the LLM is never called."""
     create_run(paper_ids=[])
     agent_cls = mock.MagicMock()
@@ -287,7 +294,7 @@ def test_select_top_papers_skips_llm_when_under_limit(monkeypatch):
 
     top, ids = agents._select_top_papers(
         papers, 2, "learn", ["python"]
-    )  # pylint: disable=protected-access
+    )
 
     assert top == papers
     assert ids == ["p1", "p2"]
@@ -306,7 +313,7 @@ def test_select_top_papers_returns_llm_selection(monkeypatch):
 
     top, ids = agents._select_top_papers(
         papers, 2, "learn", ["python"]
-    )  # pylint: disable=protected-access
+    )
 
     assert ids == ["p3", "p1"]
     assert [p.arxiv_id for p in top] == ["p3", "p1"]
@@ -330,7 +337,7 @@ def test_select_top_papers_raises_stage_error_on_llm_failure(
     with pytest.raises(StageError) as exc_info:
         agents._select_top_papers(
             papers, 2, "learn", ["python"]
-        )  # pylint: disable=protected-access
+        )
     assert exc_info.value.stage == "filter_papers"
 
 
@@ -344,7 +351,7 @@ def test_finish_daily_run_updates_existing_row(db):
     create_run()
     started_at = datetime.datetime.now()
 
-    main_mod._finish_daily_run(  # pylint: disable=protected-access
+    utils.finish_daily_run(
         RUN_ID, StatusEnum.PARTIAL, started_at, "podcast: failed to build episode MP3"
     )
 
@@ -358,7 +365,7 @@ def test_finish_daily_run_creates_row_when_run_never_started(db):
     """A run that failed before its dailyRun row existed is still recorded."""
     started_at = datetime.datetime(2026, 12, 21, 7, 0, 0)
 
-    main_mod._finish_daily_run(  # pylint: disable=protected-access
+    utils.finish_daily_run(
         None, StatusEnum.FAILED, started_at, "ConnectionError: arxiv down"
     )
 
@@ -373,11 +380,11 @@ def test_finish_daily_run_creates_row_when_run_never_started(db):
 def test_finish_daily_run_does_not_raise_on_database_error(monkeypatch):
     """Recording the status must never crash main()'s finally block."""
     monkeypatch.setattr(
-        main_mod,
+        utils,
         "update_row_db",
         mock.MagicMock(side_effect=sqlite3.OperationalError("locked")),
     )
-    main_mod._finish_daily_run(  # pylint: disable=protected-access
+    utils.finish_daily_run(
         RUN_ID, StatusEnum.SUCCESS, datetime.datetime.now()
     )
 
@@ -409,7 +416,7 @@ def test_publish_podcast_reports_failing_step(monkeypatch, failing_step, expecte
 
     assert (
         main_mod._publish_podcast(RUN_ID) == expected
-    )  # pylint: disable=protected-access
+    )
 
     order = list(steps)
     if failing_step:
@@ -459,8 +466,8 @@ def test_generate_newsletter_html_returns_none_on_database_error(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture
-def pipeline_env(db, monkeypatch):
+@pytest.fixture(name="pipeline_env")
+def fixture_pipeline_env(db, monkeypatch):
     """Patch every external step of main() with a passing fake; tests override one.
 
     filter_papers creates a real RUNNING dailyRun row in the temp DB, so the
@@ -513,7 +520,7 @@ def test_main_success(pipeline_env):
     pipeline_env.email_newsletter.assert_called_once()
     pipeline_env._publish_podcast.assert_called_once_with(
         RUN_ID
-    )  # pylint: disable=protected-access
+    )
 
 
 @pytest.mark.parametrize(
@@ -532,13 +539,13 @@ def test_main_partial_when_papers_fail(
     assert row["status"] == "partial"
     assert row["error_message"] == expected_message
     pipeline_env.email_newsletter.assert_called_once()
-    pipeline_env._publish_podcast.assert_called_once()  # pylint: disable=protected-access
+    pipeline_env._publish_podcast.assert_called_once()
 
 
 def test_main_partial_when_podcast_publish_fails(pipeline_env):
     """A podcast publishing failure makes the run PARTIAL."""
     pipeline_env._publish_podcast.return_value = (
-        "podcast: failed to upload episode to S3"  # pylint: disable=protected-access
+        "podcast: failed to upload episode to S3"
     )
     row = run_main(pipeline_env)
     assert row["status"] == "partial"
@@ -554,7 +561,7 @@ def test_main_partial_when_podcast_script_fails(pipeline_env):
     assert row["status"] == "partial"
     assert row["error_message"] == "podcast: script generation failed (title is None)"
     pipeline_env.email_newsletter.assert_called_once()
-    pipeline_env._publish_podcast.assert_not_called()  # pylint: disable=protected-access
+    pipeline_env._publish_podcast.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -573,7 +580,7 @@ def test_main_partial_when_newsletter_fails(
     row = run_main(pipeline_env)
     assert row["status"] == "partial"
     assert row["error_message"] == expected_message
-    pipeline_env._publish_podcast.assert_called_once()  # pylint: disable=protected-access
+    pipeline_env._publish_podcast.assert_called_once()
 
 
 def test_main_partial_lists_every_failure(pipeline_env):
@@ -581,7 +588,7 @@ def test_main_partial_lists_every_failure(pipeline_env):
     pipeline_env.llm.summarize_papers.return_value = 1
     pipeline_env.email_newsletter.return_value = False
     pipeline_env._publish_podcast.return_value = (
-        "podcast: failed to generate RSS feed"  # pylint: disable=protected-access
+        "podcast: failed to generate RSS feed"
     )
     row = run_main(pipeline_env)
     assert row["status"] == "partial"
@@ -602,7 +609,7 @@ def test_main_failed_when_newsletter_content_fails(pipeline_env):
         "StageError: Stage 'generate_newsletter_content'"
     )
     pipeline_env.email_newsletter.assert_not_called()
-    pipeline_env._publish_podcast.assert_not_called()  # pylint: disable=protected-access
+    pipeline_env._publish_podcast.assert_not_called()
 
 
 def test_main_failed_keeps_earlier_failures_in_message(pipeline_env):
@@ -631,7 +638,7 @@ def test_main_success_with_no_new_papers_skips_everything(pipeline_env):
     pipeline_env.llm.generate_newsletter_content.assert_not_called()
     pipeline_env.llm.generate_podcast_script.assert_not_called()
     pipeline_env.email_newsletter.assert_not_called()
-    pipeline_env._publish_podcast.assert_not_called()  # pylint: disable=protected-access
+    pipeline_env._publish_podcast.assert_not_called()
 
 
 def test_main_failed_before_run_row_exists(pipeline_env):
