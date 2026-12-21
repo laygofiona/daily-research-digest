@@ -59,7 +59,7 @@ flowchart TD
 |---|---|
 | Paper source | [arxiv](https://pypi.org/project/arxiv/) (arXiv API client) |
 | Data validation / models | [Pydantic](https://docs.pydantic.dev/) |
-| LLM orchestration | [Pydantic AI](https://ai.pydantic.dev/) + OpenAI (`gpt-5-nano`) |
+| LLM orchestration | [Pydantic AI](https://ai.pydantic.dev/) + OpenAI (`gpt-6-luna`) |
 | PDF parsing | [pypdf](https://pypi.org/project/pypdf/) |
 | Storage | SQLite |
 | Newsletter templating | [Jinja2](https://jinja.palletsprojects.com/) |
@@ -103,7 +103,7 @@ Create a `config.json` file in the project root:
   "timezone": "America/Toronto",
   "papers_per_digest": 6,
   "max_papers_fetched_per_category": 30,
-  "llm_model": "gpt-5-nano",
+  "llm_model": "gpt-6-luna",
   "llm_provider": "openai",
   "user_intention": "...",
   "tone": "..."
@@ -135,7 +135,7 @@ RECEIVER_EMAIL=
 APP_PASSWORD=
 BUCKET_NAME=
 TZ=America/Toronto
-DEFAULT_LLM_MODEL=gpt-5-nano
+DEFAULT_LLM_MODEL=gpt-6-luna
 DEFAULT_LLM_PROVIDER=openai
 ```
 
@@ -147,7 +147,7 @@ DEFAULT_LLM_PROVIDER=openai
 | `APP_PASSWORD` | Gmail [app password](https://myaccount.google.com/apppasswords) for `SENDER_EMAIL` (not your regular Gmail password) |
 | `BUCKET_NAME` | Name of the S3 bucket used to host podcast audio and the RSS feed |
 | `TZ` | Timezone the Docker container runs in, e.g. `America/Toronto` — controls when the daily cron job fires. Overrides the default set in the `Dockerfile` |
-| `DEFAULT_LLM_MODEL` | Fallback model used when `llm_model` isn't set in `config.json` (e.g. `gpt-5-nano`) |
+| `DEFAULT_LLM_MODEL` | Fallback model used when `llm_model` isn't set in `config.json` (e.g. `gpt-6-luna`) |
 | `DEFAULT_LLM_PROVIDER` | Fallback provider used when `llm_provider` isn't set in `config.json` (e.g. `openai`) |
 
 The LLM is chosen as follows: if both `llm_provider` and `llm_model` are set in
@@ -231,7 +231,7 @@ pass.
 
 Contributions are welcome!
 
-1. Fork the repo and create a branch off `main` for your change. Create a feature/<your brannch name> branch.
+1. Fork the repo and create a branch off `main` for your change. Create a feature/<your branch name> branch.
 2. Set up your own `config.json`, `.env`, and AWS credentials as described
    above so you can run the pipeline locally.
 3. Make your changes, keeping functions small and consistent with the
