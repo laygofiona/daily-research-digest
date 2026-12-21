@@ -20,5 +20,6 @@ COPY . .
 EXPOSE 8000
 
 # Run supercronic pointing to the created crontab
-# CMD ["supercronic", "/code/crontab"]
-CMD ["python", "-m", "pipeline.main"]
+CMD ["supercronic", "/code/crontab"]
+# uncomment the following line to run the pipeline directly instead of using supercronic
+# CMD ["python", "-m", "pipeline.main"]
