@@ -115,12 +115,12 @@ Create a `config.json` file in the project root:
 | `arxiv_categories` | arXiv category codes to pull papers from (e.g. `cs.AI`, `cs.AR`) |
 | `keywords` | Keywords used to filter papers for relevance |
 | `email` | Your email address |
-| `delivery_time` | Time of day the digest should be generated (`HH:MM`) |
+| `delivery_time` | Time of day the pipeline runs in Docker (`HH:MM`, 24-hour, in the container's `TZ`). Restart the container after changing it |
 | `timezone` | Timezone for `delivery_time`, e.g. `America/Toronto` |
 | `papers_per_digest` | Max number of papers included in each day's digest |
 | `max_papers_fetched_per_category` | Max papers fetched per category before filtering |
-| `llm_model` | Model used for filtering, summarizing, and writing content |
-| `llm_provider` | LLM provider (currently `openai`) |
+| `llm_model` | *(Optional)* Model used for filtering, summarizing, and writing content. Falls back to `DEFAULT_LLM_MODEL` in `.env` |
+| `llm_provider` | *(Optional)* LLM provider (currently `openai`). Falls back to `DEFAULT_LLM_PROVIDER` in `.env` |
 | `user_intention` | What you're trying to learn or achieve — guides paper selection and summaries |
 | `tone` | Tone/style used for the newsletter and podcast script |
 
@@ -134,6 +134,9 @@ SENDER_EMAIL=
 RECEIVER_EMAIL=
 APP_PASSWORD=
 BUCKET_NAME=
+TZ=America/Toronto
+DEFAULT_LLM_MODEL=gpt-5-nano
+DEFAULT_LLM_PROVIDER=openai
 ```
 
 | Key | Description |
@@ -143,6 +146,13 @@ BUCKET_NAME=
 | `RECEIVER_EMAIL` | Address the newsletter is sent to |
 | `APP_PASSWORD` | Gmail [app password](https://myaccount.google.com/apppasswords) for `SENDER_EMAIL` (not your regular Gmail password) |
 | `BUCKET_NAME` | Name of the S3 bucket used to host podcast audio and the RSS feed |
+| `TZ` | Timezone the Docker container runs in, e.g. `America/Toronto` — controls when the daily cron job fires. Overrides the default set in the `Dockerfile` |
+| `DEFAULT_LLM_MODEL` | Fallback model used when `llm_model` isn't set in `config.json` (e.g. `gpt-5-nano`) |
+| `DEFAULT_LLM_PROVIDER` | Fallback provider used when `llm_provider` isn't set in `config.json` (e.g. `openai`) |
+
+The LLM is chosen as follows: if both `llm_provider` and `llm_model` are set in
+`config.json`, those are used; otherwise the pipeline falls back to
+`DEFAULT_LLM_PROVIDER` and `DEFAULT_LLM_MODEL` from `.env`.
 
 ### 4. Configure AWS credentials
 
@@ -180,8 +190,18 @@ docker compose build && docker compose up -d
 ```
 
 This builds the image, installs dependencies, and runs the pipeline daily
-at 7:00 AM (`America/Toronto` by default — adjust `TZ` in the `Dockerfile`
-to your timezone) via cron inside the container.
+via cron ([supercronic](https://github.com/aptible/supercronic)) inside the
+container. On startup the container generates its crontab from
+`delivery_time` in `config.json` (see `pipeline/schedule.py`), so the job
+fires at that time each day, in the timezone set by `TZ` in your `.env`
+(falls back to `America/Toronto` from the `Dockerfile` if unset).
+
+The crontab is only generated at startup, so after changing `delivery_time`
+restart the container to pick up the new time:
+
+```bash
+docker compose restart
+```
 
 ## Listening to your podcast
 
@@ -204,7 +224,7 @@ pytest tests/
 
 The test suite checks connectivity to arXiv, your OpenAI key, and your S3
 bucket, plus validates your `config.json` and `.env` are populated
-correctly. Some tests hit live services and require valid credentials to
+correctly (including `DEFAULT_LLM_MODEL` and `DEFAULT_LLM_PROVIDER`). Some tests hit live services and require valid credentials to
 pass.
 
 ## Contributing

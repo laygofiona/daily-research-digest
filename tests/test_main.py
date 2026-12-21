@@ -28,6 +28,7 @@ from dotenv import load_dotenv
 
 from llm import agents
 from pipeline import main as main_mod
+from pipeline import schedule
 from pipeline import utils
 from pipeline.database import init_db, save_to_db
 from pipeline.errors import StageError
@@ -678,3 +679,25 @@ def test_main_failed_when_paper_ranking_fails(db, monkeypatch):
     conn = sqlite3.connect(db)
     assert conn.execute("SELECT COUNT(*) FROM papers").fetchone()[0] == 0
     conn.close()
+
+
+def test_build_crontab_uses_delivery_time():
+    """The generated crontab fires daily at delivery_time's hour and minute."""
+    crontab = schedule.build_crontab(datetime.time(8, 5))
+    job_lines = [line for line in crontab.splitlines() if not line.startswith("#")]
+    assert job_lines == [f"5 8 * * * {schedule.PIPELINE_COMMAND}"]
+
+
+def test_write_crontab_reads_delivery_time_from_config(tmp_path):
+    """write_crontab schedules the job from config.json's delivery_time."""
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        config_data = json.load(f)
+    config_data["delivery_time"] = "21:30"
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config_data), encoding="utf-8")
+    crontab_path = tmp_path / "crontab"
+
+    scheduled = schedule.write_crontab(str(config_path), str(crontab_path))
+
+    assert scheduled == datetime.time(21, 30)
+    assert f"30 21 * * * {schedule.PIPELINE_COMMAND}" in crontab_path.read_text()
