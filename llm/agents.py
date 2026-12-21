@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 from pydantic_ai import Agent
 from pypdf import PdfReader
 
-from errors import StageError
+from pipeline.errors import StageError
 from pipeline.database import get_connection, save_to_db, update_row_db
 from pipeline.logging_config import configure_logging
 from llm.config import get_model
@@ -223,7 +223,11 @@ class LLMClient:
 
     @staticmethod
     def summarize_papers(user_intention, tone):
-        """Summarize today's papers, writing ai_summary/ai_why_relevant back to the DB."""
+        """Summarize today's papers, writing ai_summary/ai_why_relevant back to the DB.
+
+        Returns the number of papers that failed to summarize, or None if the step
+        could not run at all (DB connection, paper query or agent setup failed).
+        """
         # simple LLM call
         # Get all paper rows that were fetched today
         papers_list: list[Paper] = []
@@ -236,7 +240,7 @@ class LLMClient:
             logging.error(
                 "Exception on summarize_papers(): Failed to connect to SQL database file: %s", e
             )
-            return
+            return None
 
         # get today's date prefix (e.g., '2026-08-24')
         today_date = datetime.now().strftime("%Y-%m-%d")
@@ -254,6 +258,8 @@ class LLMClient:
 
         except sqlite3.Error as e:
             logging.error("Exception on summarize_papers(): Extracting row: %s", e)
+            conn.close()
+            return None
 
         # close the read connection
         if conn is not None:
@@ -272,9 +278,10 @@ class LLMClient:
                 ),
             )
         except Exception as e:  # pylint: disable=broad-exception-caught
-            logging.error("Exception on filter_papers(): Initializing agent %s", e)
-            return
+            logging.error("Exception on summarize_papers(): Initializing agent %s", e)
+            return None
 
+        failed_count = 0
         # Extract pdf from each paper row and summarize
         for paper_row in papers_list:
             try:
@@ -300,6 +307,7 @@ class LLMClient:
                 logging.error(
                     "Exception for summarize_papers(): error on running summarizer agent: %s", e
                 )
+                failed_count += 1
                 continue
 
             try:
@@ -324,8 +332,11 @@ class LLMClient:
                     "ai_why_relevant sections: %s",
                     e,
                 )
+                failed_count += 1
 
             time.sleep(WAIT_SECONDS)
+
+        return failed_count
 
     @staticmethod
     def generate_newsletter_content(dailyrun_id, tone, user_intention):
