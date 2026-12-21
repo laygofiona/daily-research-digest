@@ -7,7 +7,6 @@ import io
 import json
 import logging
 import re
-import secrets
 import sqlite3
 import time
 from datetime import datetime
@@ -17,13 +16,14 @@ from dotenv import load_dotenv
 from pydantic_ai import Agent
 from pypdf import PdfReader
 
+from llm.config import get_model
 from pipeline.database import get_connection, save_to_db, update_row_db
+from pipeline.errors import StageError
 from pipeline.logging_config import configure_logging
 from pipeline.models import (
     DailyRun,
     Newsletter,
     NewsletterContent,
-    Paper,
     PapersContext,
     PaperSummary,
     PodcastEpisode,
@@ -31,7 +31,7 @@ from pipeline.models import (
     SelectedPaperIDs,
     StatusEnum,
 )
-from pipeline.utils import get_papers
+from pipeline.utils import generate_time_id, get_papers
 
 # load environment variables
 load_dotenv()
@@ -56,15 +56,6 @@ def _extract_pdf_text_from_url(url: str) -> str:
     return "\n".join([page.extract_text() or "" for page in reader.pages])
 
 
-def _generate_time_id(random_length=4) -> str:
-    """Build a sortable ID from the current timestamp plus a random hex suffix."""
-    # Timestamp down to seconds
-    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-    # Append random hex bytes
-    random_suffix = secrets.token_hex(random_length // 2)
-    return f"{timestamp}_{random_suffix}"
-
-
 def _get_new_papers(papers):
     """Return only the papers not already present in the papers table."""
     conn = None
@@ -74,7 +65,8 @@ def _get_new_papers(papers):
         cursor = conn.cursor()
     except sqlite3.Error as e:
         logging.error(
-            "Exception on filter_papers(): Failed to connect to SQL database file: %s", e
+            "Exception on filter_papers(): Failed to connect to SQL database file: %s",
+            e,
         )
         return []
 
@@ -133,7 +125,7 @@ def _select_top_papers(papers, papers_per_digest, user_intention, keywords):
 
     try:
         agent = Agent(
-            "openai:gpt-5-nano",
+            get_model(),
             output_type=SelectedPaperIDs,
             system_prompt=(
                 "You are an expert research assistant and teacher. Analyze the "
@@ -143,9 +135,14 @@ def _select_top_papers(papers, papers_per_digest, user_intention, keywords):
         )
     except Exception as e:  # pylint: disable=broad-exception-caught
         # Agent() talks to an external LLM provider; failures span network, auth,
-        # and validation errors we want to log and recover from, not enumerate.
-        logging.error("Exception on filter_papers(): Initializing filtering agent %s", e)
-        return [], []
+        # and validation errors. Raise so the run is marked FAILED instead of
+        # looking like a day with no new papers.
+        logging.error(
+            "Exception on filter_papers(): Initializing filtering agent %s", e
+        )
+        raise StageError(
+            "filter_papers", f"Failed to initialize paper-ranking agent: {e}"
+        ) from e
 
     user_prompt = (
         f"Select top relevant papers for user intention '{user_intention}' "
@@ -171,6 +168,7 @@ def _select_top_papers(papers, papers_per_digest, user_intention, keywords):
                     top_papers.append(paper)
     except Exception as e:  # pylint: disable=broad-exception-caught
         logging.error("Exception on filter_papers(): Running agent.run_sync() %s", e)
+        raise StageError("filter_papers", f"Paper-ranking agent failed: {e}") from e
 
     return top_papers, selected_ids
 
@@ -181,9 +179,11 @@ def _save_filtered_run(papers, selected_ids):
         try:
             save_to_db(paper, "papers")
         except sqlite3.Error as e:
-            logging.error("Exception on filter_papers(): Saving layer3_papers to DB: %s", e)
+            logging.error(
+                "Exception on filter_papers(): Saving layer3_papers to DB: %s", e
+            )
 
-    dailyrun_id = _generate_time_id()
+    dailyrun_id = generate_time_id()
     try:
         # create a new dailyRun row with the selected paper IDs
         daily_run = DailyRun(
@@ -220,47 +220,30 @@ class LLMClient:
         return _save_filtered_run(top_papers, selected_ids)
 
     @staticmethod
-    def summarize_papers(user_intention, tone):
-        """Summarize today's papers, writing ai_summary/ai_why_relevant back to the DB."""
+    def summarize_papers(dailyrun_id, user_intention, tone):
+        """Summarize the papers selected for dailyrun_id, writing ai_summary/ai_why_relevant
+        back to the DB.
+
+        Returns the number of papers that failed to summarize, or None if the step
+        could not run at all (papers could not be read or summarizer agent setup failed).
+        """
         # simple LLM call
-        # Get all paper rows that were fetched today
-        papers_list: list[Paper] = []
-
-        conn = None
+        # Get the paper rows selected for this daily run (dicts with arxiv_id, pdf_url, ...)
         try:
-            conn = get_connection()
-            cursor = conn.cursor()
+            papers_list = get_papers(dailyrun_id)
         except sqlite3.Error as e:
-            logging.error(
-                "Exception on summarize_papers(): Failed to connect to SQL database file: %s", e
+            logging.error("Exception on summarize_papers(): Loading papers: %s", e)
+            return None
+        if not papers_list:
+            logging.warning(
+                "summarize_papers(): No papers found for dailyRun %s", dailyrun_id
             )
-            return
-
-        # get today's date prefix (e.g., '2026-08-24')
-        today_date = datetime.now().strftime("%Y-%m-%d")
-        try:
-            # use LIKE to match any timestamp starting with today's date
-            cursor.execute(
-                "SELECT * FROM papers WHERE fetched_at LIKE ?", (f"{today_date}%",)
-            )
-
-            # get all resulting papers that were fetched today
-            res = cursor.fetchall()
-
-            # add res papers to papers_list
-            papers_list.extend(res)
-
-        except sqlite3.Error as e:
-            logging.error("Exception on summarize_papers(): Extracting row: %s", e)
-
-        # close the read connection
-        if conn is not None:
-            conn.close()
+            return 0
 
         # Initializing summarizer agent
         try:
             agent = Agent(
-                "openai:gpt-5-nano",
+                get_model(),
                 output_type=PaperSummary,
                 system_prompt=(
                     "You are an expert research assistant and teacher. Analyze and "
@@ -270,9 +253,10 @@ class LLMClient:
                 ),
             )
         except Exception as e:  # pylint: disable=broad-exception-caught
-            logging.error("Exception on filter_papers(): Initializing agent %s", e)
-            return
+            logging.error("Exception on summarize_papers(): Initializing agent %s", e)
+            return None
 
+        failed_count = 0
         # Extract pdf from each paper row and summarize
         for paper_row in papers_list:
             try:
@@ -296,8 +280,10 @@ class LLMClient:
                 time.sleep(WAIT_SECONDS)
             except Exception as e:  # pylint: disable=broad-exception-caught
                 logging.error(
-                    "Exception for summarize_papers(): error on running summarizer agent: %s", e
+                    "Exception for summarize_papers(): error on running summarizer agent: %s",
+                    e,
                 )
+                failed_count += 1
                 continue
 
             try:
@@ -322,15 +308,24 @@ class LLMClient:
                     "ai_why_relevant sections: %s",
                     e,
                 )
+                failed_count += 1
 
             time.sleep(WAIT_SECONDS)
+
+        return failed_count
 
     @staticmethod
     def generate_newsletter_content(dailyrun_id, tone, user_intention):
         """Generate the newsletter title/intro body and save it to the newsletter table."""
         # simple LLM call
         # get papers associated with dailyrun_id
-        formatted_papers = get_papers(dailyrun_id)
+        try:
+            formatted_papers = get_papers(dailyrun_id)
+        except sqlite3.Error as e:
+            raise StageError(
+                "generate_newsletter_content",
+                f"Failed to load papers from database: {e}",
+            ) from e
         deps = PapersContext(
             user_intention=user_intention, tone=tone, papers=formatted_papers
         )
@@ -338,7 +333,7 @@ class LLMClient:
         # initialize newsletter agent
         try:
             agent = Agent(
-                "openai:gpt-5-nano",
+                get_model(),
                 output_type=NewsletterContent,
                 deps_type=PapersContext,
                 system_prompt="You are a marketer, writer, and scientific researcher. "
@@ -372,6 +367,18 @@ class LLMClient:
                 "Exception for generate_newsletter_content(): error on running "
                 "newsletter agent: %s",
                 e,
+            )
+
+        # check if title and  body are None before proceeding
+        if title is None:
+            raise StageError(
+                "generate_newsletter_content",
+                "Failed to generate newsletter content: title is None",
+            )
+        if body is None:
+            raise StageError(
+                "generate_newsletter_content",
+                "Failed to generate newsletter content: body is None",
             )
 
         # generating ID
@@ -414,7 +421,12 @@ class LLMClient:
         # podcast_script column.
 
         # get papers associated with dailyrun_id
-        formatted_papers = get_papers(dailyrun_id)
+        try:
+            formatted_papers = get_papers(dailyrun_id)
+        except sqlite3.Error as e:
+            raise StageError(
+                "generate_podcast_script", f"Failed to load papers from database: {e}"
+            ) from e
         deps = PapersContext(
             user_intention=user_intention, tone=tone, papers=formatted_papers
         )
@@ -422,7 +434,7 @@ class LLMClient:
         # initialize newsletter agent
         try:
             agent = Agent(
-                "openai:gpt-5-nano",
+                get_model(),
                 output_type=PodcastEpisodeContent,
                 deps_type=PapersContext,
                 system_prompt="You are a podcaster, writer, and scientific researcher for "
@@ -444,6 +456,8 @@ class LLMClient:
 
         # Generate title and script via Pydantic AI and Open AI API
         title = None
+        body = None
+        description = None
         try:
             result = agent.run_sync(
                 f"Here are the papers to summarize:\n{json.dumps(formatted_papers, indent=2)}\n\n"
@@ -461,6 +475,23 @@ class LLMClient:
                 "Exception for generate_podcast_script(): error on running podcast "
                 "writer agent: %s",
                 e,
+            )
+
+        # check if title, body, and description are None before proceeding
+        if title is None:
+            raise StageError(
+                "generate_podcast_script",
+                "Failed to generate podcast content: title is None",
+            )
+        if body is None:
+            raise StageError(
+                "generate_podcast_script",
+                "Failed to generate podcast content: body is None",
+            )
+        if description is None:
+            raise StageError(
+                "generate_podcast_script",
+                "Failed to generate podcast content: description is None",
             )
 
         # generating ID

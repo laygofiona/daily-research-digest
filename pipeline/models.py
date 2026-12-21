@@ -31,6 +31,8 @@ class Preferences(BaseModel):
     max_papers_fetched_per_category: int
     user_intention: str
     tone: str
+    llm_model: Optional[str] = None  # Optional field for specifying the LLM model
+    llm_provider: Optional[str] = None  # Optional field for specifying the LLM provider
 
 
 class Paper(BaseModel):

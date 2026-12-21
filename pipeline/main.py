@@ -28,9 +28,10 @@ from mutagen.mp3 import MP3
 
 from llm.agents import LLMClient
 from pipeline.database import get_connection, init_db, update_row_db
+from pipeline.errors import StageError
 from pipeline.logging_config import configure_logging
 from pipeline.models import Paper, Preferences, StatusEnum
-from pipeline.utils import get_id, get_papers
+from pipeline.utils import finish_daily_run, get_id, get_papers
 
 WAIT_TIME = 5  # seconds
 
@@ -155,7 +156,11 @@ def generate_newsletter_html(dailyrun_id):
     """Render the newsletter HTML for a given dailyrun_id."""
     # Get the papers associated with dailyrun_id
     # returns a list of dicts, each dict representing a paper with keys matching the Paper model
-    papers_processed = get_papers(dailyrun_id=dailyrun_id)
+    try:
+        papers_processed = get_papers(dailyrun_id=dailyrun_id)
+    except sqlite3.Error as e:
+        logging.error("Exception on generate_newsletter_html(): Loading papers: %s", e)
+        return None
 
     # Decode the JSON-string authors/categories columns into lists for the template
     for p in papers_processed:
@@ -246,7 +251,10 @@ def generate_newsletter_html(dailyrun_id):
 
 
 def email_newsletter(newsletter_html, sender_email, receiver_email, newsletter_id):
-    """Send the newsletter HTML via SMTP and record the send time."""
+    """Send the newsletter HTML via SMTP and record the send time.
+
+    Returns True if the email was sent and recorded, False otherwise.
+    """
     # construct email message and details
     now = datetime.datetime.now()
     # creates an email-mesage object from the built-in email package
@@ -282,6 +290,9 @@ def email_newsletter(newsletter_html, sender_email, receiver_email, newsletter_i
         logging.error(
             "Exception on email_newsletter(): Failed to send email. Error: %s", e
         )
+        return False
+
+    return True
 
 
 def build_podcast_episode(podcast_id):
@@ -759,121 +770,203 @@ def upload_rss_to_s3(feed_path):
     return RSS_FEED_URL
 
 
-def main():
-    """Run the full daily pipeline: fetch, filter, summarize, and publish."""
-    # initialize database
-    init_db()
-    # get user preferences from config.json
-    preferences = read_config_json("config.json")
+def _publish_podcast(dailyrun_id):
+    """Build, upload and publish today's podcast episode.
 
-    logging.info("Executing fetch_papers()...")
-    # Get latest arXiv papers + their details from today, per config.json's categories/keywords
-    papers: list[Paper] = fetch_papers(
-        preferences.arxiv_categories,
-        preferences.keywords,
-        preferences.max_papers_fetched_per_category,
-    )
-    logging.info("Papers fetched! These are the papers fetched:")
+    Returns None on success, or a short description of the step that failed.
+    """
+    podcast_id = get_id(id_type="podcastEpisode", dailyrun_id=dailyrun_id)
+    logging.info("Building today's podcast episode...")
+    # generate podcast episode MP3 file from the script in the database, return its local path
+    podcast_ep_path = build_podcast_episode(podcast_id)
+    if not podcast_ep_path:
+        return "podcast: failed to build episode MP3"
 
-    # FILTER PAPERS to get top N (papers_per_digest) ready, store in database table papers
-    logging.info("Filtering papers...")
-    dailyrun_id = LLMClient.filter_papers(
-        papers,
-        preferences.keywords,
-        preferences.papers_per_digest,
-        preferences.user_intention,
+    # boto3 pushes MP3 to S3, saves S3 URL + metadata to podcast_episodes
+    logging.info("Uploading today's podcast episode to S3...")
+    podcast_url = upload_podcast_episode(podcast_ep_path=podcast_ep_path)
+    if not podcast_url:
+        return "podcast: failed to upload episode to S3"
+
+    # update podcastEpisode row with s3_url and published_at
+    update_row_db(
+        col_name="s3_url",
+        new_value=podcast_url,
+        row_id=podcast_id,
+        table_name="podcastEpisode",
     )
-    logging.info(
-        "Papers filtered! Only %s were selected with user intention of %s",
-        preferences.papers_per_digest,
-        preferences.user_intention,
+    update_row_db(
+        col_name="published_at",
+        new_value=datetime.datetime.now().isoformat(),
+        row_id=podcast_id,
+        table_name="podcastEpisode",
     )
 
+    # regenerate the RSS feed so podcast platforms pick up the new episode
+    logging.info("Generating RSS Feed file...")
+    feed_path = regenerate_rss_feed()
+    if not feed_path:
+        return "podcast: failed to generate RSS feed"
+
+    logging.info("Uploading RSS Feed file to S3...")
+    # upload the RSS feed XML to S3 and return its public URL
+    rss_feed_url = upload_rss_to_s3(feed_path)
+    if not rss_feed_url:
+        return "podcast: failed to upload RSS feed to S3"
+
+    logging.info("Generated RSS Feed URL: %s", rss_feed_url)
+    return None
+
+
+def _summarize_papers(dailyrun_id, preferences):
+    """Summarize the run's papers. Returns a failure description, or None."""
     logging.info(
         "Summarizing papers to populate ai_summary and ai_why_relevant fields ..."
     )
-    # SUMMARIZE PAPERS
-    LLMClient.summarize_papers(preferences.user_intention, preferences.tone)
-    logging.info("Generating newsletter content...")
-    # GENERATE NEWSLETTER CONTENT
-    LLMClient.generate_newsletter_content(
-        dailyrun_id, preferences.tone, preferences.user_intention
+    failed_papers = LLMClient.summarize_papers(
+        dailyrun_id, preferences.user_intention, preferences.tone
     )
-    logging.info("Generating podcast script...")
-    # GENERATE PODCAST SCRIPT
-    LLMClient.generate_podcast_script(
-        dailyrun_id, preferences.tone, preferences.user_intention
-    )
+    if failed_papers is None:
+        return "papers: summarization step could not run"
+    if failed_papers > 0:
+        return f"papers: {failed_papers} failed to summarize"
+    return None
 
+
+def _generate_podcast_script(dailyrun_id, preferences):
+    """Generate the podcast script. Returns a failure description, or None.
+
+    A script failure only loses today's podcast, so it is not fatal to the run.
+    """
+    logging.info("Generating podcast script...")
+    try:
+        LLMClient.generate_podcast_script(
+            dailyrun_id, preferences.tone, preferences.user_intention
+        )
+    except StageError as e:
+        logging.error("Exception on main(): %s", e)
+        return f"podcast: script generation failed ({e.reason})"
+    return None
+
+
+def _send_newsletter(dailyrun_id):
+    """Render and email the newsletter. Returns a failure description, or None."""
     logging.info("Sending newsletter...")
-    # use existing newsletter tempalte for html, deterministc
+    # use existing newsletter template for html, deterministic
     newsletter_html = generate_newsletter_html(dailyrun_id)
     newsletter_id = get_id(id_type="newsletter", dailyrun_id=dailyrun_id)
+    if not newsletter_html:
+        return "newsletter: failed to render HTML"
     # send the newsletter via SMTP and record the send time in the database
-    email_newsletter(
+    if not email_newsletter(
         newsletter_html,
         os.getenv("SENDER_EMAIL"),
         os.getenv("RECEIVER_EMAIL"),
         newsletter_id,
+    ):
+        return "newsletter: failed to send email"
+    logging.info("Newsletter sent to %s...", os.getenv("RECEIVER_EMAIL"))
+    return None
+
+
+def _publish_digest(dailyrun_id, preferences, failures):
+    """Summarize the papers, then produce and send the newsletter and podcast.
+
+    Non-fatal step failures are appended to failures (so main() still has them if
+    a later step raises); a StageError from newsletter content generation is fatal
+    and propagates.
+    """
+    summarize_failure = _summarize_papers(dailyrun_id, preferences)
+    if summarize_failure:
+        failures.append(summarize_failure)
+
+    logging.info("Generating newsletter content...")
+    LLMClient.generate_newsletter_content(
+        dailyrun_id, preferences.tone, preferences.user_intention
     )
-    logging.info("Newsletter sent to %s...", os.getenv("SENDER_EMAIL"))
-    # gets returned s3 url and metadata
-    podcast_id = get_id(id_type="podcastEpisode", dailyrun_id=dailyrun_id)
-    logging.info("Building today's podcast episode...")
-    # generate podcast episode MP3 file from the script in the database
-    # return its local path
-    podcast_ep_path = build_podcast_episode(podcast_id)
-    # upload podcast episode to RSS
-    # boto3 pushes MP3 to S3, saves S3 URL + metadata to podcast_episodes
-    if podcast_ep_path:
-        logging.info("Uploading today's podcast episode to S3...")
-        podcast_url = upload_podcast_episode(podcast_ep_path=podcast_ep_path)
-        if podcast_url:
-            # update podcastEpisode row with s3_url and published_at
-            update_row_db(
-                col_name="s3_url",
-                new_value=podcast_url,
-                row_id=podcast_id,
-                table_name="podcastEpisode",
-            )
-            update_row_db(
-                col_name="published_at",
-                new_value=datetime.datetime.now().isoformat(),
-                row_id=podcast_id,
-                table_name="podcastEpisode",
-            )
 
-            # regenerate the RSS feed so podcast platforms pick up the new episode
-            logging.info("Generating RSS Feed file...")
-            feed_path = regenerate_rss_feed()
-            if feed_path:
-                logging.info("Uploading RSS Feed file to S3...")
-                # upload the RSS feed XML to S3 and return its public URL
-                rss_feed_url = upload_rss_to_s3(feed_path)
+    script_failure = _generate_podcast_script(dailyrun_id, preferences)
+    if script_failure:
+        failures.append(script_failure)
 
-                # update dailyRun row completed_at and status columns
-                if rss_feed_url:
-                    logging.info("Generated RSS Feed URL: %s", rss_feed_url)
-                    update_row_db(
-                        col_name="completed_at",
-                        new_value=datetime.datetime.now(),
-                        row_id=dailyrun_id,
-                        table_name="dailyRun",
-                    )
-                    update_row_db(
-                        col_name="status",
-                        new_value=StatusEnum.SUCCESS,
-                        row_id=dailyrun_id,
-                        table_name="dailyRun",
-                    )
-                else:
-                    logging.warning("RSS Feed URL not generated.")
-                    update_row_db(
-                        col_name="status",
-                        new_value=StatusEnum.FAILED,
-                        row_id=dailyrun_id,
-                        table_name="dailyRun",
-                    )
+    newsletter_failure = _send_newsletter(dailyrun_id)
+    if newsletter_failure:
+        failures.append(newsletter_failure)
+
+    # without a script there is no episode to build, so skip publishing
+    if not script_failure:
+        podcast_failure = _publish_podcast(dailyrun_id)
+        if podcast_failure:
+            failures.append(podcast_failure)
+
+
+def main():
+    """Run the full daily pipeline: fetch, filter, summarize, and publish."""
+    dailyrun_id = None
+    started_at = datetime.datetime.now()
+    # steps that failed without raising; any entry makes the run PARTIAL
+    failures: list[str] = []
+    status = StatusEnum.FAILED
+    error_message = None
+    try:
+        logging.info("Starting daily pipeline...")
+        # initialize database
+        init_db()
+        # get user preferences from config.json
+        preferences = read_config_json("config.json")
+
+        logging.info("Executing fetch_papers()...")
+        # Get latest arXiv papers + their details from today, per config.json's categories/keywords
+        papers: list[Paper] = fetch_papers(
+            preferences.arxiv_categories,
+            preferences.keywords,
+            preferences.max_papers_fetched_per_category,
+        )
+        logging.info("Papers fetched!")
+
+        # FILTER PAPERS to get top N (papers_per_digest) ready, store in database table papers
+        logging.info("Filtering papers...")
+        dailyrun_id = LLMClient.filter_papers(
+            papers,
+            preferences.keywords,
+            preferences.papers_per_digest,
+            preferences.user_intention,
+        )
+        selected_papers = get_papers(dailyrun_id)
+        logging.info(
+            "Papers filtered! %s of up to %s were selected with user intention of %s",
+            len(selected_papers),
+            preferences.papers_per_digest,
+            preferences.user_intention,
+        )
+
+        # nothing new to report: finish the run without sending an email or podcast
+        # (the finally block records the status)
+        if not selected_papers:
+            logging.info(
+                "No new papers selected today; skipping newsletter and podcast."
+            )
+            status = StatusEnum.SUCCESS
+            error_message = "no new papers"
+            return
+
+        _publish_digest(dailyrun_id, preferences, failures)
+
+        if failures:
+            status = StatusEnum.PARTIAL
+            error_message = "; ".join(failures)
+            logging.warning("Daily pipeline partially failed: %s", error_message)
+        else:
+            status = StatusEnum.SUCCESS
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        logging.exception("Exception on main(): %s", e)
+        status = StatusEnum.FAILED
+        error_message = f"{type(e).__name__}: {e}"
+        if failures:
+            error_message += " (earlier failures: " + "; ".join(failures) + ")"
+    finally:
+        finish_daily_run(dailyrun_id, status, started_at, error_message)
+        logging.info("Daily pipeline completed with status %s.", status.value)
 
 
 if __name__ == "__main__":
