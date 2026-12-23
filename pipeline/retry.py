@@ -18,12 +18,13 @@ from botocore.exceptions import (
 )
 from pydantic_ai.exceptions import ContentFilterError, UsageLimitExceeded, UserError
 from tenacity import (
-    before_sleep_log,
     retry,
     retry_if_exception,
     stop_after_attempt,
     wait_exponential_jitter,
 )
+
+from pipeline.logging_config import describe_error, http_status
 
 logger = logging.getLogger(__name__)
 
@@ -83,24 +84,6 @@ PERMANENT_ERROR_TYPES = (
 )
 
 
-def _http_status(exc):
-    """Return the HTTP status carried by exc, or None if it has none."""
-    # requests.HTTPError: exc.response.status_code
-    response = getattr(exc, "response", None)
-    status = getattr(response, "status_code", None)
-    if isinstance(status, int):
-        return status
-    # openai.APIStatusError and pydantic_ai ModelHTTPError: exc.status_code
-    status = getattr(exc, "status_code", None)
-    if isinstance(status, int):
-        return status
-    # aiohttp.ClientResponseError, incl. the WSServerHandshakeError edge-tts raises
-    status = getattr(exc, "status", None)
-    if isinstance(status, int):
-        return status
-    return None
-
-
 def _llm_error_code(exc):
     """Return the provider's error code from an LLM HTTP error body, if any."""
     body = getattr(exc, "body", None)
@@ -149,7 +132,7 @@ def is_retryable(exc):
     if isinstance(exc, smtplib.SMTPException):
         return _is_retryable_smtp_error(exc)
 
-    status = _http_status(exc)
+    status = http_status(exc)
     if status is not None:
         if status == 429 and _llm_error_code(exc) in PERMANENT_LLM_ERROR_CODES:
             return False  # out of credits looks like a rate limit, but waiting won't fix it
@@ -159,6 +142,18 @@ def is_retryable(exc):
 
     # timeouts, connection errors, 5xx, throttling, flaky model output
     return True
+
+
+def _log_retry(retry_state):
+    # tenacity's own before_sleep_log includes the exception message, which can
+    # hold addresses, key fragments or URLs: log only the safe description
+    logger.warning(
+        "Retrying %s in %.1fs after attempt %d failed: %s",
+        retry_state.fn.__name__,
+        retry_state.next_action.sleep,
+        retry_state.attempt_number,
+        describe_error(retry_state.outcome.exception()),
+    )
 
 
 # Up to 4 attempts in total, waiting ~2s, ~4s, ~8s (plus up to 1s jitter, capped
@@ -171,5 +166,5 @@ with_retry = retry(
     stop=stop_after_attempt(4),
     wait=wait_exponential_jitter(multiplier=2, max=60),
     reraise=True,
-    before_sleep=before_sleep_log(logger, logging.WARNING),
+    before_sleep=_log_retry,
 )

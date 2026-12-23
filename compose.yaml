@@ -1,8 +1,6 @@
 services:
   script:
     build: .
-    ports:
-      - '8000:8000'
     volumes:
       - .:/code
       # boto3 reads AWS credentials/config from ~/.aws (container runs as root)

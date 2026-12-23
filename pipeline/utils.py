@@ -9,7 +9,7 @@ import sqlite3
 from datetime import datetime
 
 from pipeline.database import get_connection, save_to_db, update_row_db
-from pipeline.logging_config import configure_logging
+from pipeline.logging_config import configure_logging, describe_error
 from pipeline.models import DailyRun
 
 configure_logging()
@@ -47,7 +47,9 @@ def get_papers(dailyrun_id):
                 paper_ids = json.loads(row["papers_ids"])
             except json.JSONDecodeError as e:
                 logging.error(
-                    "Exception on get_papers(): Decoding papers_ids from dailyRun %s", e
+                    "Exception on get_papers(): Decoding papers_ids from dailyRun %s: %s",
+                    dailyrun_id,
+                    describe_error(e),
                 )
 
         papers_processed = []
@@ -62,7 +64,7 @@ def get_papers(dailyrun_id):
         logging.error(
             "Exception on get_papers(): Reading papers for dailyRun %s: %s",
             dailyrun_id,
-            e,
+            describe_error(e),
         )
         raise
     finally:
@@ -98,7 +100,7 @@ def get_id(id_type: str, dailyrun_id):
             "Exception on get_id(): Failed to get %s for dailyRun %s: %s",
             column,
             dailyrun_id,
-            e,
+            describe_error(e),
         )
     finally:
         if conn is not None:
@@ -130,7 +132,7 @@ def finish_daily_run(dailyrun_id, status, started_at, error_message=None):
                 "Exception on finish_daily_run(): Failed to create dailyRun row "
                 "for status %s: %s",
                 status.value,
-                e,
+                describe_error(e),
             )
         return
     try:
@@ -157,5 +159,5 @@ def finish_daily_run(dailyrun_id, status, started_at, error_message=None):
         logging.error(
             "Exception on finish_daily_run(): Failed to update dailyRun %s: %s",
             dailyrun_id,
-            e,
+            describe_error(e),
         )

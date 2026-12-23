@@ -38,5 +38,6 @@ def write_crontab(config_path: str, crontab_path: str) -> datetime.time:
 
 if __name__ == "__main__":
     output_path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_CRONTAB_PATH
-    scheduled = write_crontab(CONFIG_PATH, output_path)
-    print(f"Scheduled daily pipeline run at {scheduled.strftime('%H:%M')} -> {output_path}")
+    write_crontab(CONFIG_PATH, output_path)
+    # delivery_time and paths are config: keep them out of the container logs
+    print("Scheduled daily pipeline run.")

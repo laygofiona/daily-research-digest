@@ -6,6 +6,8 @@ import os
 
 from dotenv import load_dotenv
 
+from pipeline.logging_config import describe_error
+
 
 def get_model():
     """Return the "provider:model" string for the LLM agents.
@@ -25,13 +27,13 @@ def get_model():
             "LLM model or provider not set in config.json. Using default model from .env."
         )
     except (OSError, json.JSONDecodeError) as e:
-        logging.error("Error loading preferences: %s", e)
+        logging.error("Error loading preferences: %s", describe_error(e))
 
     # If not set in config.json, check .env for default model and provider
     try:
         load_dotenv()  # Load environment variables from .env file
     except OSError as e:
-        logging.error("Error loading .env: %s", e)
+        logging.error("Error loading .env: %s", describe_error(e))
 
     llm_model = os.getenv("DEFAULT_LLM_MODEL")
     llm_provider = os.getenv("DEFAULT_LLM_PROVIDER")
