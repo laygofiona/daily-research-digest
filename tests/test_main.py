@@ -20,14 +20,19 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+import aiohttp
 import arxiv
 import boto3
+import requests
+from boto3.exceptions import S3UploadFailedError
 from botocore.exceptions import ClientError, NoCredentialsError
 from openai import OpenAI, OpenAIError
 from dotenv import load_dotenv
+from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior, UserError
 
 from llm import agents
 from pipeline import main as main_mod
+from pipeline import retry as retry_mod
 from pipeline import schedule
 from pipeline import utils
 from pipeline.database import init_db, save_to_db
@@ -43,6 +48,7 @@ REQUIRED_ENV_KEYS = [
     "RECEIVER_EMAIL",
     "APP_PASSWORD",
     "BUCKET_NAME",
+    "AWS_REGION",
     "DEFAULT_LLM_MODEL",
     "DEFAULT_LLM_PROVIDER",
 ]
@@ -70,7 +76,7 @@ def test_s3_bucket_connection():
     bucket_name = os.getenv("BUCKET_NAME")
     assert bucket_name, "BUCKET_NAME is not set in the environment"
 
-    s3 = boto3.client("s3")
+    s3 = boto3.client("s3", region_name=os.getenv("AWS_REGION"))
     try:
         s3.head_bucket(Bucket=bucket_name)
     except (ClientError, NoCredentialsError) as e:
@@ -116,7 +122,11 @@ def fixture_db(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_sleep(monkeypatch):
-    """Skip the rate-limit sleeps in the LLM steps."""
+    """Skip the rate-limit sleeps in the LLM steps and tenacity's retry backoff.
+
+    agents.time is the global time module, and tenacity's default sleep calls
+    time.sleep, so this one patch covers both.
+    """
     monkeypatch.setattr(agents.time, "sleep", lambda *_: None)
 
 
@@ -236,7 +246,10 @@ def test_summarize_papers_counts_failures_and_writes_successes(db, monkeypatch):
     save_to_db(make_paper("not-selected"), "papers")
 
     agent = mock.MagicMock()
-    agent.run_sync.side_effect = [fake_summary_result(), RuntimeError("LLM down")]
+    # p1 succeeds; p2 fails on every one of its 4 retry attempts
+    agent.run_sync.side_effect = [fake_summary_result()] + [
+        RuntimeError("LLM down")
+    ] * 4
     monkeypatch.setattr(agents, "Agent", mock.MagicMock(return_value=agent))
     monkeypatch.setattr(agents, "get_model", mock.MagicMock())
     monkeypatch.setattr(agents, "_extract_pdf_text_from_url", lambda url: "pdf text")
@@ -244,7 +257,7 @@ def test_summarize_papers_counts_failures_and_writes_successes(db, monkeypatch):
     failed = agents.LLMClient.summarize_papers(RUN_ID, "learn", "casual")
 
     assert failed == 1
-    assert agent.run_sync.call_count == 2
+    assert agent.run_sync.call_count == 5
     conn = sqlite3.connect(db)
     summaries = dict(conn.execute("SELECT arxiv_id, ai_summary FROM papers").fetchall())
     conn.close()
@@ -414,6 +427,7 @@ def test_publish_podcast_reports_failing_step(monkeypatch, failing_step, expecte
         monkeypatch.setattr(main_mod, name, fake)
     monkeypatch.setattr(main_mod, "get_id", mock.MagicMock(return_value=42))
     monkeypatch.setattr(main_mod, "update_row_db", mock.MagicMock())
+    monkeypatch.setattr(main_mod, "REGION", "ca-central-1")
 
     assert (
         main_mod._publish_podcast(RUN_ID) == expected
@@ -423,6 +437,37 @@ def test_publish_podcast_reports_failing_step(monkeypatch, failing_step, expecte
     if failing_step:
         for later in order[order.index(failing_step) + 1 :]:
             steps[later].assert_not_called()
+
+
+def test_publish_podcast_reports_missing_region(monkeypatch):
+    """Without AWS_REGION the podcast step is skipped with a clear reason."""
+    build = mock.MagicMock()
+    monkeypatch.setattr(main_mod, "build_podcast_episode", build)
+    monkeypatch.setattr(main_mod, "REGION", None)
+
+    assert main_mod._publish_podcast(RUN_ID) == "podcast: AWS_REGION is not set"
+    build.assert_not_called()
+
+
+def test_upload_steps_do_not_touch_bucket_setup(monkeypatch):
+    """The daily run only uploads; it never creates the bucket or changes its policy."""
+    s3 = mock.MagicMock()
+    monkeypatch.setattr(main_mod.boto3, "client", mock.MagicMock(return_value=s3))
+    monkeypatch.setattr(
+        main_mod.requests, "head", mock.MagicMock(return_value=SimpleNamespace(status_code=200))
+    )
+
+    main_mod.upload_podcast_episode("/tmp/ep.mp3")
+    main_mod.upload_rss_to_s3("/tmp/feed.xml")
+
+    for setup_call in (
+        "head_bucket",
+        "create_bucket",
+        "put_public_access_block",
+        "put_bucket_policy",
+    ):
+        getattr(s3, setup_call).assert_not_called()
+    assert s3.upload_file.call_count == 2
 
 
 def test_email_newsletter_returns_true_on_success(monkeypatch):
@@ -440,16 +485,179 @@ def test_email_newsletter_returns_true_on_success(monkeypatch):
 
 
 def test_email_newsletter_returns_false_on_smtp_error(monkeypatch):
-    """An SMTP failure returns False instead of raising."""
-    monkeypatch.setattr(
-        main_mod.smtplib,
-        "SMTP_SSL",
-        mock.MagicMock(side_effect=smtplib.SMTPException("auth failed")),
+    """A persistent transient SMTP failure is retried 4 times, then returns False."""
+    smtp_ssl = mock.MagicMock(
+        side_effect=smtplib.SMTPServerDisconnected("connection unexpectedly closed")
     )
+    monkeypatch.setattr(main_mod.smtplib, "SMTP_SSL", smtp_ssl)
     assert (
         main_mod.email_newsletter("<p>hi</p>", "from@example.com", "to@example.com", 7)
         is False
     )
+    assert smtp_ssl.call_count == 4
+
+
+def test_email_newsletter_does_not_retry_bad_app_password(monkeypatch):
+    """A rejected login (535) fails on the first attempt: retrying can't fix it."""
+    smtp = mock.MagicMock()
+    smtp.__enter__.return_value.login.side_effect = smtplib.SMTPAuthenticationError(
+        535, b"Username and Password not accepted"
+    )
+    smtp_ssl = mock.MagicMock(return_value=smtp)
+    monkeypatch.setattr(main_mod.smtplib, "SMTP_SSL", smtp_ssl)
+
+    assert (
+        main_mod.email_newsletter("<p>hi</p>", "from@example.com", "to@example.com", 7)
+        is False
+    )
+    assert smtp_ssl.call_count == 1
+
+
+def test_email_newsletter_retries_transient_smtp_error(monkeypatch):
+    """A transient connection failure is retried and the email still goes out."""
+    smtp = mock.MagicMock()
+    smtp_ssl = mock.MagicMock(side_effect=[OSError("connection reset"), smtp])
+    monkeypatch.setattr(main_mod.smtplib, "SMTP_SSL", smtp_ssl)
+    monkeypatch.setattr(main_mod, "update_row_db", mock.MagicMock())
+
+    assert main_mod.email_newsletter(
+        "<p>hi</p>", "from@example.com", "to@example.com", 7
+    )
+    assert smtp_ssl.call_count == 2
+    smtp.__enter__.return_value.send_message.assert_called_once()
+
+
+def test_select_top_papers_retries_transient_llm_error(monkeypatch):
+    """A one-off agent.run_sync failure is retried instead of failing the run."""
+    agent = mock.MagicMock()
+    agent.run_sync.side_effect = [
+        TimeoutError("LLM timeout"),
+        SimpleNamespace(output=SimpleNamespace(selected_ids=["p1"])),
+    ]
+    monkeypatch.setattr(agents, "Agent", mock.MagicMock(return_value=agent))
+    monkeypatch.setattr(agents, "get_model", mock.MagicMock())
+    papers = [make_paper(f"p{i}") for i in range(1, 5)]
+
+    _, ids = agents._select_top_papers(papers, 1, "learn", ["python"])
+
+    assert ids == ["p1"]
+    assert agent.run_sync.call_count == 2
+
+
+def test_s3_upload_retries_then_reraises_original_error():
+    """After 4 failed attempts the original boto3 error is raised, not a RetryError."""
+    s3 = mock.MagicMock()
+    s3.upload_file.side_effect = ClientError(
+        {"Error": {"Code": "SlowDown", "Message": "slow down"}}, "PutObject"
+    )
+    with pytest.raises(ClientError):
+        main_mod._s3_upload_file(s3, "/tmp/ep.mp3", "podcasts/ep.mp3", "audio/mpeg")
+    assert s3.upload_file.call_count == 4
+
+
+def test_pdf_download_does_not_retry_404(monkeypatch):
+    """A PDF that returns 404 is requested once, not 4 times."""
+    response = requests.Response()
+    response.status_code = 404
+    get = mock.MagicMock(return_value=response)
+    monkeypatch.setattr(agents.requests, "get", get)
+
+    with pytest.raises(requests.HTTPError):
+        agents._download_pdf("https://arxiv.org/pdf/missing")
+    assert get.call_count == 1
+
+
+def test_s3_upload_does_not_retry_missing_local_file():
+    """A missing local file fails on the first attempt."""
+    s3 = mock.MagicMock()
+    s3.upload_file.side_effect = FileNotFoundError("media/cover_image.jpeg")
+    with pytest.raises(FileNotFoundError):
+        main_mod._s3_upload_file(s3, "media/cover_image.jpeg", "k", "image/jpeg")
+    assert s3.upload_file.call_count == 1
+
+
+def _http_error(status):
+    response = requests.Response()
+    response.status_code = status
+    return requests.HTTPError(response=response)
+
+
+def _aws_error(code, status):
+    return ClientError(
+        {
+            "Error": {"Code": code, "Message": code},
+            "ResponseMetadata": {"HTTPStatusCode": status},
+        },
+        "PutObject",
+    )
+
+
+def _s3_upload_failed(code, status):
+    """Build an S3UploadFailedError chained to a ClientError, as boto3 raises it."""
+    try:
+        try:
+            raise _aws_error(code, status)
+        except ClientError as e:
+            raise S3UploadFailedError(f"Failed to upload: {e}")  # pylint: disable=raise-missing-from
+    except S3UploadFailedError as wrapped:
+        return wrapped
+
+
+@pytest.mark.parametrize(
+    "exc, expected",
+    [
+        # PDF download (requests)
+        (_http_error(404), False),
+        (_http_error(403), False),
+        (_http_error(429), True),
+        (_http_error(503), True),
+        (requests.ConnectionError("reset"), True),
+        (requests.Timeout("slow"), True),
+        (requests.exceptions.MissingSchema("no scheme"), False),
+        # LLM (pydantic-ai)
+        (ModelHTTPError(401, "gpt"), False),
+        (ModelHTTPError(400, "gpt", body={"code": "context_length_exceeded"}), False),
+        (ModelHTTPError(429, "gpt", body={"code": "insufficient_quota"}), False),
+        (ModelHTTPError(429, "gpt", body={"code": "rate_limit_exceeded"}), True),
+        (ModelHTTPError(500, "gpt"), True),
+        (UnexpectedModelBehavior("invalid structured output"), True),
+        (UserError("bad agent config"), False),
+        # TTS (edge-tts / aiohttp)
+        (
+            aiohttp.WSServerHandshakeError(
+                None, (), status=403, message="Invalid response status"
+            ),
+            False,
+        ),
+        (
+            aiohttp.WSServerHandshakeError(None, (), status=503, message="busy"),
+            True,
+        ),
+        (aiohttp.ServerDisconnectedError(), True),
+        # S3 (boto3)
+        (_aws_error("AccessDenied", 403), False),
+        (_aws_error("NoSuchBucket", 404), False),
+        (_aws_error("RequestTimeout", 400), True),
+        (_aws_error("SlowDown", 503), True),
+        (_s3_upload_failed("AccessDenied", 403), False),
+        (_s3_upload_failed("InternalError", 500), True),
+        (NoCredentialsError(), False),
+        # SMTP
+        (smtplib.SMTPAuthenticationError(535, b"bad credentials"), False),
+        (smtplib.SMTPAuthenticationError(454, b"try again later"), True),
+        (smtplib.SMTPRecipientsRefused({"x@example.com": (550, b"no mailbox")}), False),
+        (smtplib.SMTPServerDisconnected("closed"), True),
+        # local files and bugs
+        (FileNotFoundError("missing.mp3"), False),
+        (PermissionError("denied"), False),
+        (TypeError("bad arg"), False),
+        (ConnectionResetError("reset"), True),
+        (TimeoutError("timed out"), True),
+    ],
+)
+def test_is_retryable(exc, expected):
+    """Transient errors are retried; errors that will never succeed are not."""
+    assert retry_mod.is_retryable(exc) is expected
 
 
 def test_generate_newsletter_html_returns_none_on_database_error(monkeypatch):

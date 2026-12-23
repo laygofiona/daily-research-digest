@@ -31,6 +31,7 @@ from pipeline.database import get_connection, init_db, update_row_db
 from pipeline.errors import StageError
 from pipeline.logging_config import configure_logging
 from pipeline.models import Paper, Preferences, StatusEnum
+from pipeline.retry import with_retry
 from pipeline.utils import finish_daily_run, get_id, get_papers
 
 WAIT_TIME = 5  # seconds
@@ -39,7 +40,8 @@ TEMPLATES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templa
 SMTP_SERVER = "smtp.gmail.com"
 SMTP_PORT = 465  # Use 465 for SSL, or 587 for TLS/STARTTLS
 BUCKET_NAME = os.getenv("BUCKET_NAME")
-REGION = "ca-central-1"
+# S3 bucket region; the bucket itself is created once by scripts/setup_bucket.py
+REGION = os.getenv("AWS_REGION")
 COVER_IMAGE_PATH = "media/cover_image.jpeg"
 
 # RSS feed / iTunes metadata (no dedicated "podcast" table, so these are static)
@@ -83,10 +85,41 @@ def read_config_json(path: str):
     return preferences
 
 
+@with_retry
 async def generate_audio(text, voice, rate, output_file):
     """Synthesize speech audio for text with edge-tts and save it to output_file."""
     communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
     await communicate.save(output_file)
+
+
+@with_retry
+def _s3_upload_file(s3, local_path, s3_key, content_type):
+    """Upload a local file to the bucket under s3_key, retrying transient failures."""
+    s3.upload_file(
+        local_path,
+        BUCKET_NAME,
+        s3_key,
+        ExtraArgs={"ContentType": content_type},
+    )
+
+
+@with_retry
+def _s3_put_object(s3, s3_key, body, content_type):
+    """Write bytes to the bucket under s3_key, retrying transient failures."""
+    s3.put_object(
+        Bucket=BUCKET_NAME,
+        Key=s3_key,
+        Body=body,
+        ContentType=content_type,
+    )
+
+
+@with_retry
+def _smtp_send(msg, sender_email):
+    """Log in to the SMTP server and send msg, retrying transient failures."""
+    with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT) as server:
+        server.login(sender_email, os.getenv("APP_PASSWORD"))
+        server.send_message(msg)
 
 
 def _tag_podcast_audio(mp3_path, episode_title):
@@ -273,9 +306,7 @@ def email_newsletter(newsletter_html, sender_email, receiver_email, newsletter_i
 
     # establish a secure connection and send the email
     try:
-        with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT) as server:
-            server.login(sender_email, os.getenv("APP_PASSWORD"))
-            server.send_message(msg)
+        _smtp_send(msg, sender_email)
         logging.info("Email sent successfully!")
 
         # update newsletter row table
@@ -396,98 +427,15 @@ def build_podcast_episode(podcast_id):
     return output_path
 
 
-def _ensure_public_bucket(s3):
-    bucket_exists = False
-
-    # Check if the bucket exists
-    try:
-        s3.head_bucket(Bucket=BUCKET_NAME)
-        bucket_exists = True
-    except ClientError as e:
-        error_code = e.response["Error"]["Code"]
-        # 404 means the bucket does not exist and needs to be created
-        if error_code != "404":
-            # If it's a 403 or other permission issue, re-raise or log it
-            logging.warning("head_bucket returned code %s: %s", error_code, e)
-
-    # Create the bucket ONLY if it doesn't exist
-    if not bucket_exists:
-        try:
-            if REGION == "us-east-1":
-                s3.create_bucket(Bucket=BUCKET_NAME)
-            else:
-                s3.create_bucket(
-                    Bucket=BUCKET_NAME,
-                    CreateBucketConfiguration={"LocationConstraint": REGION},
-                )
-        except ClientError as e:
-            error_code = e.response["Error"]["Code"]
-            if error_code in ["BucketAlreadyOwnedByYou", "BucketAlreadyExists"]:
-                logging.info("Bucket %s already exists.", BUCKET_NAME)
-                bucket_exists = True
-            else:
-                raise
-
-    # reapply public bucket access settings
-    # to ensure public-read access is enabled,
-    # even if the bucket already existed
-    # allows files to be shared publicly,
-    # allows bucket to apply public policies
-    try:
-        s3.put_public_access_block(
-            Bucket=BUCKET_NAME,
-            PublicAccessBlockConfiguration={
-                "BlockPublicAcls": False,
-                "IgnorePublicAcls": False,
-                "BlockPublicPolicy": False,
-                "RestrictPublicBuckets": False,
-            },
-        )
-    except ClientError as e:
-        logging.warning("put_public_access_block failed for %s: %s", BUCKET_NAME, e)
-
-    # apply Public Read Policy
-    # attaches a JSON access policy granting READ/download access to all objects in the bucket
-    public_read_policy = {
-        "Version": "2012-10-17",
-        "Statement": [
-            {
-                "Sid": "PublicReadGetObject",
-                "Effect": "Allow",
-                "Principal": "*",
-                "Action": "s3:GetObject",
-                "Resource": f"arn:aws:s3:::{BUCKET_NAME}/*",
-            }
-        ],
-    }
-    try:
-        s3.put_bucket_policy(Bucket=BUCKET_NAME, Policy=json.dumps(public_read_policy))
-    except ClientError as e:
-        logging.warning("put_bucket_policy failed for %s: %s", BUCKET_NAME, e)
-
-
 def upload_podcast_episode(podcast_ep_path):
     """Upload a podcast episode file to S3 and return its public URL."""
     s3 = boto3.client("s3", region_name=REGION)
-
-    try:
-        _ensure_public_bucket(s3)
-    except ClientError as e:
-        logging.error(
-            "Exception on upload_podcast_episode(): Failed to create bucket: %s", e
-        )
-        return None
 
     # Upload the file under a stable key
     # set destination path inside bucket
     s3_key = f"podcasts/{os.path.basename(podcast_ep_path)}"
     try:
-        s3.upload_file(
-            podcast_ep_path,
-            BUCKET_NAME,
-            s3_key,
-            ExtraArgs={"ContentType": "audio/mpeg"},
-        )
+        _s3_upload_file(s3, podcast_ep_path, s3_key, "audio/mpeg")
     except (ClientError, S3UploadFailedError, OSError) as e:
         logging.error(
             "Exception on upload_podcast_episode(): Failed to upload file: %s", e
@@ -540,11 +488,8 @@ def _upload_podcast_website(s3, cover_image_url):
             </body>
         </html>"""
     try:
-        s3.put_object(
-            Bucket=BUCKET_NAME,
-            Key=PODCAST_WEBSITE_S3_KEY,
-            Body=website_html.encode("utf-8"),
-            ContentType="text/html",
+        _s3_put_object(
+            s3, PODCAST_WEBSITE_S3_KEY, website_html.encode("utf-8"), "text/html"
         )
     except ClientError as e:
         logging.error(
@@ -593,11 +538,8 @@ def _upload_cover_image(s3):
     try:
         # retrieve the media type of the cover image, it also returns encoding, but ignores it
         content_type, _ = mimetypes.guess_type(COVER_IMAGE_PATH)
-        s3.upload_file(
-            COVER_IMAGE_PATH,
-            BUCKET_NAME,
-            COVER_IMAGE_S3_KEY,
-            ExtraArgs={"ContentType": content_type or "image/jpeg"},
+        _s3_upload_file(
+            s3, COVER_IMAGE_PATH, COVER_IMAGE_S3_KEY, content_type or "image/jpeg"
         )
         return f"https://{BUCKET_NAME}.s3.{REGION}.amazonaws.com/{COVER_IMAGE_S3_KEY}"
     except (ClientError, S3UploadFailedError, OSError) as e:
@@ -681,15 +623,6 @@ def _add_episode_entries(fg, episodes, cover_image_url):
 def regenerate_rss_feed():
     """Rebuild the RSS feed XML from every published podcast episode in the DB."""
     s3 = boto3.client("s3", region_name=REGION)
-    try:
-        # ensure the S3 bucket exists and is public
-        # create the bucket if DNE
-        _ensure_public_bucket(s3)
-    except ClientError as e:
-        logging.error(
-            "Exception on regenerate_rss_feed(): Failed to create bucket: %s", e
-        )
-        return None
 
     # adds cover image to bucket
     cover_image_url = _upload_cover_image(s3)
@@ -731,22 +664,11 @@ def regenerate_rss_feed():
 def upload_rss_to_s3(feed_path):
     """Upload the RSS feed file to S3 and return its public URL."""
     s3 = boto3.client("s3", region_name=REGION)
-    try:
-        # ensure the S3 bucket exists and is public
-        _ensure_public_bucket(s3)
-    except ClientError as e:
-        logging.error("Exception on upload_rss_to_s3(): Failed to create bucket: %s", e)
-        return None
 
     # uploads that XML to S3 at a stable key with content-type application/rss+xml
     # (public read comes from the bucket policy)
     try:
-        s3.upload_file(
-            feed_path,
-            BUCKET_NAME,
-            RSS_S3_KEY,
-            ExtraArgs={"ContentType": "application/rss+xml"},
-        )
+        _s3_upload_file(s3, feed_path, RSS_S3_KEY, "application/rss+xml")
     except (ClientError, S3UploadFailedError, OSError) as e:
         logging.error(
             "Exception on upload_rss_to_s3(): Failed to upload RSS feed: %s", e
@@ -775,6 +697,11 @@ def _publish_podcast(dailyrun_id):
 
     Returns None on success, or a short description of the step that failed.
     """
+    if not REGION:
+        # S3 URLs embed the region, so nothing can be published without it
+        logging.error("Exception on _publish_podcast(): AWS_REGION is not set")
+        return "podcast: AWS_REGION is not set"
+
     podcast_id = get_id(id_type="podcastEpisode", dailyrun_id=dailyrun_id)
     logging.info("Building today's podcast episode...")
     # generate podcast episode MP3 file from the script in the database, return its local path

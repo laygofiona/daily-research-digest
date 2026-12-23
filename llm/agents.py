@@ -20,6 +20,7 @@ from llm.config import get_model
 from pipeline.database import get_connection, save_to_db, update_row_db
 from pipeline.errors import StageError
 from pipeline.logging_config import configure_logging
+from pipeline.retry import with_retry
 from pipeline.models import (
     DailyRun,
     Newsletter,
@@ -41,15 +42,25 @@ configure_logging()
 WAIT_SECONDS = 5
 
 
-def _extract_pdf_text_from_url(url: str) -> str:
-    """Download a PDF from url and return its concatenated page text."""
-    # fetch raw PDF content in bytes over HTTP
+@with_retry
+def _download_pdf(url: str) -> bytes:
+    """Fetch raw PDF bytes over HTTP, retrying transient failures."""
     response = requests.get(url, timeout=30)
     # checks for the response code and errors out if 4xx/5xx
     response.raise_for_status()
+    return response.content
 
+
+@with_retry
+def _run_agent(agent, *args, **kwargs):
+    """Call agent.run_sync, retrying transient LLM/provider failures."""
+    return agent.run_sync(*args, **kwargs)
+
+
+def _extract_pdf_text_from_url(url: str) -> str:
+    """Download a PDF from url and return its concatenated page text."""
     # wraps bytes in a binary stream so PdfReader can read it as a file-like object
-    pdf_file = io.BytesIO(response.content)
+    pdf_file = io.BytesIO(_download_pdf(url))
     reader = PdfReader(pdf_file)
 
     # Extract text
@@ -155,7 +166,8 @@ def _select_top_papers(papers, papers_per_digest, user_intention, keywords):
         time.sleep(WAIT_SECONDS)
         # pass context so Pydantic's validator knows the dynamic limit
         # execute agent loop
-        result = agent.run_sync(
+        result = _run_agent(
+            agent,
             f"User Query: {user_prompt}\n\n"
             f"Candidate Papers:\n{[p.model_dump() for p in papers]}",
             deps={"papers_per_digest": papers_per_digest},
@@ -266,7 +278,8 @@ class LLMClient:
                 # Summarize the paper using OpenAI API via Pydantic AI
                 # LLM writes short summary per selected paper, saves to ai_summary column
                 # and ai_why_relevant column
-                result = agent.run_sync(
+                result = _run_agent(
+                    agent,
                     f"Student Intention: {user_intention}\n\n"
                     f"Here is the full text of the paper:\n\n{pdf_text}\n\n"
                     "Understand it thoroughly and write a less than 150 word summary and "
@@ -352,7 +365,8 @@ class LLMClient:
         title = None
         body = None
         try:
-            result = agent.run_sync(
+            result = _run_agent(
+                agent,
                 f"Here are the papers to summarize:\n{json.dumps(formatted_papers, indent=2)}\n\n"
                 "Write a clear, captivating intro body under 150 words.",
                 deps=deps,
@@ -459,7 +473,8 @@ class LLMClient:
         body = None
         description = None
         try:
-            result = agent.run_sync(
+            result = _run_agent(
+                agent,
                 f"Here are the papers to summarize:\n{json.dumps(formatted_papers, indent=2)}\n\n"
                 "Write a clear, captivating podcast script under 800 words, title, and a "
                 "short description (under 100 words) of the podcast episode",
