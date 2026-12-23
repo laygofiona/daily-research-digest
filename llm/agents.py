@@ -19,7 +19,7 @@ from pypdf import PdfReader
 from llm.config import get_model
 from pipeline.database import get_connection, save_to_db, update_row_db
 from pipeline.errors import StageError
-from pipeline.logging_config import configure_logging
+from pipeline.logging_config import configure_logging, describe_error
 from pipeline.retry import with_retry
 from pipeline.models import (
     DailyRun,
@@ -77,7 +77,7 @@ def _get_new_papers(papers):
     except sqlite3.Error as e:
         logging.error(
             "Exception on filter_papers(): Failed to connect to SQL database file: %s",
-            e,
+            describe_error(e),
         )
         return []
 
@@ -94,7 +94,7 @@ def _get_new_papers(papers):
             logging.error(
                 "Exception on filter_papers(): Failed to execute select SQL query "
                 "for layer1_papers: %s",
-                e,
+                describe_error(e),
             )
 
     if conn is not None:
@@ -117,7 +117,7 @@ def _filter_by_keywords(papers, keywords):
             logging.error(
                 "Exception on filter_papers(): Failed to execute REGEX search "
                 "pattern for layer2_papers: %s",
-                e,
+                describe_error(e),
             )
             continue
 
@@ -149,7 +149,7 @@ def _select_top_papers(papers, papers_per_digest, user_intention, keywords):
         # and validation errors. Raise so the run is marked FAILED instead of
         # looking like a day with no new papers.
         logging.error(
-            "Exception on filter_papers(): Initializing filtering agent %s", e
+            "Exception on filter_papers(): Initializing filtering agent %s", describe_error(e)
         )
         raise StageError(
             "filter_papers", f"Failed to initialize paper-ranking agent: {e}"
@@ -179,7 +179,10 @@ def _select_top_papers(papers, papers_per_digest, user_intention, keywords):
                 if paper.arxiv_id == selected_id:
                     top_papers.append(paper)
     except Exception as e:  # pylint: disable=broad-exception-caught
-        logging.error("Exception on filter_papers(): Running agent.run_sync() %s", e)
+        logging.error(
+            "Exception on filter_papers(): Running agent.run_sync() %s",
+            describe_error(e),
+        )
         raise StageError("filter_papers", f"Paper-ranking agent failed: {e}") from e
 
     return top_papers, selected_ids
@@ -192,7 +195,7 @@ def _save_filtered_run(papers, selected_ids):
             save_to_db(paper, "papers")
         except sqlite3.Error as e:
             logging.error(
-                "Exception on filter_papers(): Saving layer3_papers to DB: %s", e
+                "Exception on filter_papers(): Saving layer3_papers to DB: %s", describe_error(e)
             )
 
     dailyrun_id = generate_time_id()
@@ -207,7 +210,7 @@ def _save_filtered_run(papers, selected_ids):
         # save the dailyRun row to the database dailyRun table
         save_to_db(daily_run, "dailyRun")
     except sqlite3.Error as e:
-        logging.error("Exception on filter_papers(): Creating daily_run row: %s", e)
+        logging.error("Exception on filter_papers(): Creating daily_run row: %s", describe_error(e))
 
     # return the dailyrun_id so it can be used for subsequent steps in the pipeline
     return dailyrun_id
@@ -244,7 +247,7 @@ class LLMClient:
         try:
             papers_list = get_papers(dailyrun_id)
         except sqlite3.Error as e:
-            logging.error("Exception on summarize_papers(): Loading papers: %s", e)
+            logging.error("Exception on summarize_papers(): Loading papers: %s", describe_error(e))
             return None
         if not papers_list:
             logging.warning(
@@ -265,7 +268,10 @@ class LLMClient:
                 ),
             )
         except Exception as e:  # pylint: disable=broad-exception-caught
-            logging.error("Exception on summarize_papers(): Initializing agent %s", e)
+            logging.error(
+                "Exception on summarize_papers(): Initializing agent %s",
+                describe_error(e),
+            )
             return None
 
         failed_count = 0
@@ -294,7 +300,7 @@ class LLMClient:
             except Exception as e:  # pylint: disable=broad-exception-caught
                 logging.error(
                     "Exception for summarize_papers(): error on running summarizer agent: %s",
-                    e,
+                    describe_error(e),
                 )
                 failed_count += 1
                 continue
@@ -319,7 +325,7 @@ class LLMClient:
                 logging.error(
                     "Exception for summarize_papers(): error on updating ai_summary and "
                     "ai_why_relevant sections: %s",
-                    e,
+                    describe_error(e),
                 )
                 failed_count += 1
 
@@ -356,7 +362,8 @@ class LLMClient:
             )
         except Exception as e:  # pylint: disable=broad-exception-caught
             logging.error(
-                "Exception on generate_newsletter_content(): Initializing agent %s", e
+                "Exception on generate_newsletter_content(): Initializing agent %s",
+                describe_error(e),
             )
             return
 
@@ -380,7 +387,7 @@ class LLMClient:
             logging.error(
                 "Exception for generate_newsletter_content(): error on running "
                 "newsletter agent: %s",
-                e,
+                describe_error(e),
             )
 
         # check if title and  body are None before proceeding
@@ -408,7 +415,7 @@ class LLMClient:
             logging.error(
                 "Exception for generate_newsletter_content(): adding newsletter row "
                 "to newsletter table: %s",
-                e,
+                describe_error(e),
             )
 
         # Update dailyRun row to add newsletter_id
@@ -423,7 +430,7 @@ class LLMClient:
             logging.error(
                 "Exception for generate_newsletter_content(): updating newsletter_id "
                 "in dailyRun table: %s",
-                e,
+                describe_error(e),
             )
 
     @staticmethod
@@ -464,7 +471,7 @@ class LLMClient:
             )
         except Exception as e:  # pylint: disable=broad-exception-caught
             logging.error(
-                "Exception on generate_podcast_script(): Initializing agent %s", e
+                "Exception on generate_podcast_script(): Initializing agent %s", describe_error(e)
             )
             return
 
@@ -489,7 +496,7 @@ class LLMClient:
             logging.error(
                 "Exception for generate_podcast_script(): error on running podcast "
                 "writer agent: %s",
-                e,
+                describe_error(e),
             )
 
         # check if title, body, and description are None before proceeding
@@ -527,7 +534,7 @@ class LLMClient:
             logging.error(
                 "Exception for generate_podcast_script(): adding podcast row to "
                 "podcastEpisode table: %s",
-                e,
+                describe_error(e),
             )
 
         # Update dailyRun row to add podcast_id
@@ -542,5 +549,5 @@ class LLMClient:
             logging.error(
                 "Exception for generate_podcast_script(): updating podcast_id in "
                 "dailyRun table: %s",
-                e,
+                describe_error(e),
             )

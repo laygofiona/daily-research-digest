@@ -10,6 +10,7 @@ import re
 import shutil
 import smtplib
 import sqlite3
+import sys
 import tempfile
 import time
 import uuid
@@ -29,7 +30,7 @@ from mutagen.mp3 import MP3
 from llm.agents import LLMClient
 from pipeline.database import get_connection, init_db, update_row_db
 from pipeline.errors import StageError
-from pipeline.logging_config import configure_logging
+from pipeline.logging_config import configure_logging, describe_error
 from pipeline.models import Paper, Preferences, StatusEnum
 from pipeline.retry import with_retry
 from pipeline.utils import finish_daily_run, get_id, get_papers
@@ -136,7 +137,7 @@ def _tag_podcast_audio(mp3_path, episode_title):
         # ID3v2.3 (not mutagen's v2.4 default) + a v1 tag for widest validator/player compatibility
         audio.save(v1=2, v2_version=3)
     except (OSError, ID3Error) as e:
-        logging.error("Exception on _tag_podcast_audio(): %s", e)
+        logging.error("Exception on _tag_podcast_audio(): %s", describe_error(e))
 
 
 def fetch_papers(categories, keywords, limit):
@@ -180,7 +181,7 @@ def fetch_papers(categories, keywords, limit):
             time.sleep(WAIT_TIME)  # wait to avoid hitting the API rate limit
         except Exception as e:  # pylint: disable=broad-exception-caught
             # log and continue with the next category rather than abort
-            logging.error("Exception on fetch_papers(): %s", e)
+            logging.error("Exception on fetch_papers(): %s", describe_error(e))
     # return list of Paper objects (not yet filtered by keywords or user intention)
     return papers_arr
 
@@ -192,7 +193,10 @@ def generate_newsletter_html(dailyrun_id):
     try:
         papers_processed = get_papers(dailyrun_id=dailyrun_id)
     except sqlite3.Error as e:
-        logging.error("Exception on generate_newsletter_html(): Loading papers: %s", e)
+        logging.error(
+            "Exception on generate_newsletter_html(): Loading papers: %s",
+            describe_error(e),
+        )
         return None
 
     # Decode the JSON-string authors/categories columns into lists for the template
@@ -207,7 +211,7 @@ def generate_newsletter_html(dailyrun_id):
             logging.error(
                 "Exception on generate_newsletter_html(): Decoding authors for paper %s: %s",
                 p.get("arxiv_id"),
-                e,
+                describe_error(e),
             )
             p["authors"] = []
         try:
@@ -220,7 +224,7 @@ def generate_newsletter_html(dailyrun_id):
             logging.error(
                 "Exception on generate_newsletter_html(): Decoding categories for paper %s: %s",
                 p.get("arxiv_id"),
-                e,
+                describe_error(e),
             )
             p["categories"] = []
 
@@ -233,7 +237,7 @@ def generate_newsletter_html(dailyrun_id):
     except sqlite3.Error as e:
         logging.error(
             "Exception on generate_newsletter_html(): Failed to connect to SQL database file: %s",
-            e,
+            describe_error(e),
         )
         return None
 
@@ -263,7 +267,7 @@ def generate_newsletter_html(dailyrun_id):
         logging.error(
             "Exception on generate_newsletter_html(): Extracting title, body_content "
             "from newsletter %s",
-            e,
+            describe_error(e),
         )
     finally:
         conn.close()
@@ -319,7 +323,7 @@ def email_newsletter(newsletter_html, sender_email, receiver_email, newsletter_i
 
     except (smtplib.SMTPException, OSError, sqlite3.Error) as e:
         logging.error(
-            "Exception on email_newsletter(): Failed to send email. Error: %s", e
+            "Exception on email_newsletter(): Failed to send email. Error: %s", describe_error(e)
         )
         return False
 
@@ -339,7 +343,7 @@ def build_podcast_episode(podcast_id):
     except sqlite3.Error as e:
         logging.error(
             "Exception on build_podcast_episode(): Failed to fetch podcastEpisode row: %s",
-            e,
+            describe_error(e),
         )
         return None
     finally:
@@ -370,9 +374,8 @@ def build_podcast_episode(podcast_id):
                     os.remove(path)
             except OSError as e:
                 logging.error(
-                    "Exception on build_podcast_episode() on removing contents inside %s: %s",
-                    temp_path,
-                    e,
+                    "Exception on build_podcast_episode() on clearing the temp folder: %s",
+                    describe_error(e),
                 )
 
     # edge-tts converts script to MP3
@@ -391,7 +394,7 @@ def build_podcast_episode(podcast_id):
         # edge-tts calls an external TTS service
         # treat any failure as a skip-and-log
         logging.error(
-            "Exception on build_podcast_episode(): Failed to generate audio: %s", e
+            "Exception on build_podcast_episode(): Failed to generate audio: %s", describe_error(e)
         )
         return None
 
@@ -421,7 +424,7 @@ def build_podcast_episode(podcast_id):
         logging.error(
             "Exception on build_podcast_episode(): Failed to update duration_seconds/"
             "file_size_bytes: %s",
-            e,
+            describe_error(e),
         )
 
     return output_path
@@ -438,7 +441,7 @@ def upload_podcast_episode(podcast_ep_path):
         _s3_upload_file(s3, podcast_ep_path, s3_key, "audio/mpeg")
     except (ClientError, S3UploadFailedError, OSError) as e:
         logging.error(
-            "Exception on upload_podcast_episode(): Failed to upload file: %s", e
+            "Exception on upload_podcast_episode(): Failed to upload file: %s", describe_error(e)
         )
         return None
 
@@ -450,14 +453,13 @@ def upload_podcast_episode(podcast_ep_path):
         res = requests.head(url, timeout=REQUEST_TIMEOUT)
         if res.status_code != 200:
             logging.error(
-                "Exception on upload_podcast_episode(): URL check failed with status %s: %s",
+                "Exception on upload_podcast_episode(): URL check failed with status %s",
                 res.status_code,
-                url,
             )
             return None
     except requests.exceptions.RequestException as e:
         logging.error(
-            "Exception on upload_podcast_episode(): Failed to verify URL: %s", e
+            "Exception on upload_podcast_episode(): Failed to verify URL: %s", describe_error(e)
         )
         return None
 
@@ -494,7 +496,7 @@ def _upload_podcast_website(s3, cover_image_url):
     except ClientError as e:
         logging.error(
             "Exception on _upload_podcast_website(): Failed to upload website page: %s",
-            e,
+            describe_error(e),
         )
 
 
@@ -544,7 +546,8 @@ def _upload_cover_image(s3):
         return f"https://{BUCKET_NAME}.s3.{REGION}.amazonaws.com/{COVER_IMAGE_S3_KEY}"
     except (ClientError, S3UploadFailedError, OSError) as e:
         logging.error(
-            "Exception on regenerate_rss_feed(): Failed to upload cover image: %s", e
+            "Exception on regenerate_rss_feed(): Failed to upload cover image: %s",
+            describe_error(e),
         )
         return None
 
@@ -564,7 +567,7 @@ def _get_published_episodes():
     except sqlite3.Error as e:
         logging.error(
             "Exception on regenerate_rss_feed(): Failed to read podcastEpisode rows: %s",
-            e,
+            describe_error(e),
         )
         return None
     finally:
@@ -642,7 +645,6 @@ def regenerate_rss_feed():
 
     # save to a .xml file in /temp folder
     temp_path = os.path.join(tempfile.gettempdir(), "research_digest_podcast")
-    logging.info("Temp path for RSS feed: %s", temp_path)
     if not os.path.isdir(temp_path):
         os.mkdir(temp_path)
     feed_path = os.path.join(temp_path, "feed.xml")
@@ -651,7 +653,8 @@ def regenerate_rss_feed():
         fg.rss_file(feed_path, pretty=True)
     except OSError as e:
         logging.error(
-            "Exception on regenerate_rss_feed(): Failed to write RSS XML file: %s", e
+            "Exception on regenerate_rss_feed(): Failed to write RSS XML file: %s",
+            describe_error(e),
         )
         return None
 
@@ -671,7 +674,7 @@ def upload_rss_to_s3(feed_path):
         _s3_upload_file(s3, feed_path, RSS_S3_KEY, "application/rss+xml")
     except (ClientError, S3UploadFailedError, OSError) as e:
         logging.error(
-            "Exception on upload_rss_to_s3(): Failed to upload RSS feed: %s", e
+            "Exception on upload_rss_to_s3(): Failed to upload RSS feed: %s", describe_error(e)
         )
         return None
 
@@ -682,12 +685,13 @@ def upload_rss_to_s3(feed_path):
         res = requests.head(RSS_FEED_URL, timeout=REQUEST_TIMEOUT)
         if res.status_code != 200:
             logging.error(
-                "Exception on upload_rss_to_s3(): URL check failed with status %s: %s",
+                "Exception on upload_rss_to_s3(): URL check failed with status %s",
                 res.status_code,
-                RSS_FEED_URL,
             )
     except requests.exceptions.RequestException as e:
-        logging.error("Exception on upload_rss_to_s3(): Failed to verify URL: %s", e)
+        logging.error(
+            "Exception on upload_rss_to_s3(): Failed to verify URL: %s", describe_error(e)
+        )
 
     return RSS_FEED_URL
 
@@ -741,7 +745,7 @@ def _publish_podcast(dailyrun_id):
     if not rss_feed_url:
         return "podcast: failed to upload RSS feed to S3"
 
-    logging.info("Generated RSS Feed URL: %s", rss_feed_url)
+    logging.info("RSS feed uploaded.")
     return None
 
 
@@ -771,7 +775,7 @@ def _generate_podcast_script(dailyrun_id, preferences):
             dailyrun_id, preferences.tone, preferences.user_intention
         )
     except StageError as e:
-        logging.error("Exception on main(): %s", e)
+        logging.error("Exception on main(): %s", describe_error(e))
         return f"podcast: script generation failed ({e.reason})"
     return None
 
@@ -792,7 +796,7 @@ def _send_newsletter(dailyrun_id):
         newsletter_id,
     ):
         return "newsletter: failed to send email"
-    logging.info("Newsletter sent to %s...", os.getenv("RECEIVER_EMAIL"))
+    logging.info("Newsletter sent.")
     return None
 
 
@@ -861,10 +865,9 @@ def main():
         )
         selected_papers = get_papers(dailyrun_id)
         logging.info(
-            "Papers filtered! %s of up to %s were selected with user intention of %s",
+            "Papers filtered! %s of up to %s were selected.",
             len(selected_papers),
             preferences.papers_per_digest,
-            preferences.user_intention,
         )
 
         # nothing new to report: finish the run without sending an email or podcast
@@ -886,7 +889,7 @@ def main():
         else:
             status = StatusEnum.SUCCESS
     except Exception as e:  # pylint: disable=broad-exception-caught
-        logging.exception("Exception on main(): %s", e)
+        logging.exception("Exception on main(): %s", describe_error(e))
         status = StatusEnum.FAILED
         error_message = f"{type(e).__name__}: {e}"
         if failures:
@@ -894,6 +897,10 @@ def main():
     finally:
         finish_daily_run(dailyrun_id, status, started_at, error_message)
         logging.info("Daily pipeline completed with status %s.", status.value)
+
+    # non-zero exit so cron/supercronic and Docker report the run as failed
+    if status is StatusEnum.FAILED:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

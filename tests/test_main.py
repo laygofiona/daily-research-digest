@@ -8,10 +8,12 @@ LLM, SMTP, S3 and arXiv calls replaced by mocks.
 
 # The unit tests deliberately exercise private helpers such as _select_top_papers
 # and _publish_podcast.
-# pylint: disable=protected-access
+# pylint: disable=protected-access,too-many-lines
 
 import datetime
+import io
 import json
+import logging
 import os
 import re
 import smtplib
@@ -33,6 +35,7 @@ from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior, User
 from llm import agents
 from pipeline import main as main_mod
 from pipeline import retry as retry_mod
+from pipeline import logging_config
 from pipeline import schedule
 from pipeline import utils
 from pipeline.database import init_db, save_to_db
@@ -713,11 +716,20 @@ def fixture_pipeline_env(db, monkeypatch):
 
 
 def run_main(env):
-    """Run main() and return the single dailyRun row it recorded."""
-    main_mod.main()
+    """Run main() and return the single dailyRun row it recorded.
+
+    Also checks the exit contract: main() exits with code 1 only for a FAILED
+    run, and returns normally (exit code 0) for SUCCESS and PARTIAL.
+    """
+    try:
+        main_mod.main()
+        exit_code = 0
+    except SystemExit as e:
+        exit_code = e.code
     rows = fetch_runs(env.db)
     assert len(rows) == 1
     assert rows[0]["completed_at"] is not None
+    assert exit_code == (1 if rows[0]["status"] == "failed" else 0)
     return rows[0]
 
 
@@ -878,7 +890,9 @@ def test_main_failed_when_paper_ranking_fails(db, monkeypatch):
     )
     monkeypatch.setattr(agents, "get_model", mock.MagicMock())
 
-    main_mod.main()
+    with pytest.raises(SystemExit) as exc_info:
+        main_mod.main()
+    assert exc_info.value.code == 1
 
     [row] = fetch_runs(db)
     assert row["status"] == "failed"
@@ -887,6 +901,145 @@ def test_main_failed_when_paper_ranking_fails(db, monkeypatch):
     conn = sqlite3.connect(db)
     assert conn.execute("SELECT COUNT(*) FROM papers").fetchone()[0] == 0
     conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Logging: no emails, keys or config in logs
+# ---------------------------------------------------------------------------
+
+SECRET_EMAIL = "reader@example.com"
+SECRET_KEY = "sk-proj-SECRETabcdef123456"
+
+
+def _model_http_401():
+    return ModelHTTPError(
+        401,
+        "gpt",
+        body={"message": f"Incorrect API key provided: {SECRET_KEY}"},
+    )
+
+
+def _invalid_config_error():
+    try:
+        Preferences(keywords=["my secret research topic"])
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return e
+    raise AssertionError("Preferences accepted an incomplete config")
+
+
+@pytest.mark.parametrize(
+    "exc, expected",
+    [
+        (
+            smtplib.SMTPRecipientsRefused({SECRET_EMAIL: (550, b"no such user")}),
+            "SMTPRecipientsRefused (SMTP 550)",
+        ),
+        (
+            smtplib.SMTPAuthenticationError(535, f"bad login for {SECRET_EMAIL}".encode()),
+            "SMTPAuthenticationError (SMTP 535)",
+        ),
+        (_model_http_401(), "ModelHTTPError (HTTP 401)"),
+        (_aws_error("AccessDenied", 403), "ClientError (AccessDenied, HTTP 403)"),
+        (_s3_upload_failed("NoSuchBucket", 404), "S3UploadFailedError (NoSuchBucket, HTTP 404)"),
+        (_http_error(404), "HTTPError (HTTP 404)"),
+        (
+            StageError("filter_papers", f"agent failed: {SECRET_KEY}"),
+            "StageError (stage filter_papers)",
+        ),
+        (_invalid_config_error(), "ValidationError"),
+        (RuntimeError(f"boom {SECRET_EMAIL}"), "RuntimeError"),
+        (sqlite3.OperationalError("database is locked"), "OperationalError (database is locked)"),
+    ],
+)
+def test_describe_error_never_includes_the_message(exc, expected):
+    """Errors are logged as type + code only: messages can hold addresses, keys, config."""
+    described = logging_config.describe_error(exc)
+    assert described == expected
+    for secret in (SECRET_EMAIL, SECRET_KEY, "my secret research topic"):
+        assert secret not in described
+
+
+def _emit_through_redacting_handler(logger_name, emit):
+    """Log via a handler carrying RedactingFilter and return the formatted output."""
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.addFilter(logging_config.RedactingFilter())
+    logger = logging.getLogger(logger_name)
+    logger.addHandler(handler)
+    logger.propagate = False
+    try:
+        emit(logger)
+    finally:
+        logger.removeHandler(handler)
+        logger.propagate = True
+    return stream.getvalue()
+
+
+def test_redacting_filter_scrubs_secrets_and_traceback_messages(monkeypatch):
+    """Whatever slips past the call sites (incl. library logs) is scrubbed at the handler."""
+    monkeypatch.setenv("APP_PASSWORD", "hunter2-app-password")
+
+    def emit(logger):
+        logger.warning(
+            "login %s with %s using %s from AKIAABCDEFGHIJKLMNOP",
+            SECRET_EMAIL,
+            "hunter2-app-password",
+            SECRET_KEY,
+        )
+        try:
+            raise RuntimeError(f"SMTP refused {SECRET_EMAIL}")
+        except RuntimeError:
+            logger.exception("send failed")
+
+    output = _emit_through_redacting_handler("third_party_lib", emit)
+
+    for secret in (SECRET_EMAIL, SECRET_KEY, "hunter2-app-password", "AKIAABCDEFGHIJKLMNOP"):
+        assert secret not in output
+    assert "[REDACTED]" in output
+    # the traceback keeps file/line/function for debugging, but not the message
+    assert "Traceback (most recent call last)" in output
+    assert "in emit" in output
+    assert "SMTP refused" not in output
+
+
+def test_configure_logging_quiets_url_logging_libraries():
+    """arxiv/httpx log query and request URLs at INFO, so only their warnings are kept."""
+    logging_config.configure_logging()
+    for name in ("arxiv", "httpx", "botocore", "openai", "pydantic_ai"):
+        assert logging.getLogger(name).getEffectiveLevel() >= logging.WARNING
+
+
+def test_main_logs_no_email_or_config(pipeline_env, monkeypatch, caplog):
+    """A full run logs counts and IDs only: no receiver address or user_intention."""
+    monkeypatch.setenv("RECEIVER_EMAIL", SECRET_EMAIL)
+    monkeypatch.setenv("SENDER_EMAIL", "sender@example.com")
+    pipeline_env.llm.summarize_papers.return_value = 1
+
+    with caplog.at_level(logging.INFO):
+        run_main(pipeline_env)
+
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert "Newsletter sent." in logged
+    for leaked in (
+        SECRET_EMAIL,
+        "sender@example.com",
+        make_prefs().user_intention,
+        "[REDACTED]",  # would mean a call site passed a secret and only the filter caught it
+    ):
+        assert leaked not in logged
+
+
+def test_main_failure_log_has_error_type_not_message(pipeline_env, caplog):
+    """An unexpected exception is logged by type; its message (here an address) is not."""
+    pipeline_env.email_newsletter.side_effect = RuntimeError(f"rejected {SECRET_EMAIL}")
+
+    with caplog.at_level(logging.INFO):
+        row = run_main(pipeline_env)
+
+    assert row["status"] == "failed"
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(m.startswith("Exception on main(): RuntimeError") for m in messages)
+    assert not any(SECRET_EMAIL in m for m in messages)
 
 
 def test_build_crontab_uses_delivery_time():
