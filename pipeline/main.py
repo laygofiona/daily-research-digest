@@ -28,7 +28,7 @@ from mutagen.id3 import ID3, TALB, TIT2, TPE1, error as ID3Error
 from mutagen.mp3 import MP3
 
 from llm.agents import LLMClient
-from pipeline.database import get_connection, init_db, update_row_db
+from pipeline.database import checkpoint_db, get_connection, init_db, update_row_db
 from pipeline.errors import StageError
 from pipeline.logging_config import configure_logging, describe_error
 from pipeline.models import Paper, Preferences, StatusEnum
@@ -895,8 +895,13 @@ def main():
         if failures:
             error_message += " (earlier failures: " + "; ".join(failures) + ")"
     finally:
-        finish_daily_run(dailyrun_id, status, started_at, error_message)
-        logging.info("Daily pipeline completed with status %s.", status.value)
+        try:
+            finish_daily_run(dailyrun_id, status, started_at, error_message)
+            logging.info("Daily pipeline completed with status %s.", status.value)
+        finally:
+            # Last database step: move every write from app.db-wal into app.db,
+            # since the workflow uploads only app.db
+            checkpoint_db()
 
     # non-zero exit so cron/supercronic and Docker report the run as failed
     if status is StatusEnum.FAILED:

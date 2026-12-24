@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import smtplib
 import sqlite3
 from types import SimpleNamespace
@@ -33,6 +34,7 @@ from dotenv import load_dotenv
 from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior, UserError
 
 from llm import agents
+from pipeline import database
 from pipeline import main as main_mod
 from pipeline import retry as retry_mod
 from pipeline import logging_config
@@ -361,6 +363,62 @@ def test_select_top_papers_raises_stage_error_on_llm_failure(
 # ---------------------------------------------------------------------------
 # pipeline.main helpers
 # ---------------------------------------------------------------------------
+
+
+def test_checkpoint_db_moves_wal_writes_into_db_file(db, tmp_path):
+    """After the checkpoint, a copy of app.db alone (no -wal file) has every write."""
+    wal = tmp_path / "app.db-wal"
+    # An idle open connection keeps SQLite from folding the WAL in on close,
+    # like a run where something still holds the database at exit
+    keeper = sqlite3.connect(db)
+    # connect() is lazy; a finished query really opens the file without holding a lock
+    keeper.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    try:
+        create_run()
+        assert wal.stat().st_size > 0
+
+        assert database.checkpoint_db() is True
+        assert wal.stat().st_size == 0
+    finally:
+        keeper.close()
+
+    copy = tmp_path / "uploaded.db"
+    shutil.copy(db, copy)
+    conn = sqlite3.connect(copy)
+    try:
+        assert conn.execute("SELECT id FROM dailyRun").fetchall() == [(RUN_ID,)]
+    finally:
+        conn.close()
+
+
+def test_checkpoint_db_does_not_create_missing_db(tmp_path, monkeypatch):
+    """A run that never made app.db must not leave an empty one to upload."""
+    monkeypatch.chdir(tmp_path)
+
+    assert database.checkpoint_db() is False
+    assert not (tmp_path / "app.db").exists()
+
+
+def test_main_checkpoints_db_even_when_recording_status_fails(monkeypatch):
+    """The checkpoint runs last, even if the pipeline and finish_daily_run both fail."""
+    calls = []
+
+    def fail_init_db():
+        raise sqlite3.OperationalError("disk I/O error")
+
+    def fail_finish(*_args):
+        calls.append("finish_daily_run")
+        raise RuntimeError("could not record status")
+
+    monkeypatch.setattr(main_mod, "init_db", fail_init_db)
+    monkeypatch.setattr(main_mod, "finish_daily_run", fail_finish)
+    monkeypatch.setattr(
+        main_mod, "checkpoint_db", lambda: calls.append("checkpoint_db")
+    )
+
+    with pytest.raises(RuntimeError):
+        main_mod.main()
+    assert calls == ["finish_daily_run", "checkpoint_db"]
 
 
 def test_finish_daily_run_updates_existing_row(db):
