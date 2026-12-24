@@ -829,6 +829,21 @@ def _publish_digest(dailyrun_id, preferences, failures):
         podcast_failure = _publish_podcast(dailyrun_id)
         if podcast_failure:
             failures.append(podcast_failure)
+            
+            
+def already_succeeded_today() -> bool:
+    # check for a successful dailyRun entry in the database with today's date
+    """True if a run already finished SUCCESS today (same clock as dailyRun.started_at)."""
+    today = datetime.datetime.now().date().isoformat()
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM dailyRun WHERE status = ? AND started_at LIKE ? LIMIT 1",
+            (StatusEnum.SUCCESS.value, f"{today}%"),
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
 
 
 def main():
@@ -843,6 +858,12 @@ def main():
         logging.info("Starting daily pipeline...")
         # initialize database
         init_db()
+        
+        # if successful run already exists today, skip the rest of the pipeline
+        if already_succeeded_today() and os.getenv("FORCE_RUN") != "1":
+            logging.info("A successful run already exists for today; nothing to do.")
+            return
+        
         # get user preferences from config.json
         preferences = read_config_json("config.json")
 
