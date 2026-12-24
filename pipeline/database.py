@@ -1,8 +1,12 @@
 """SQLite persistence helpers for the pipeline's papers, newsletter, and podcast tables."""
 
 import json
+import logging
+import os
 import sqlite3
 from enum import Enum
+
+from pipeline.logging_config import describe_error
 
 
 def get_connection(db_path: str = "app.db") -> sqlite3.Connection:
@@ -238,6 +242,45 @@ def update_row_db(
 
     conn.commit()
     conn.close()
+
+
+def checkpoint_db(db_path: str = "app.db") -> bool:
+    """Copy every write from the -wal file into db_path and empty the -wal file.
+
+    Call once before the pipeline exits, so that copying only db_path (as the
+    scheduled workflow does) keeps every write. Returns True if the checkpoint
+    finished. Never raises: a failure is logged, because exiting must still work.
+    """
+    # Don't create an empty database when the run never got far enough to make one
+    if not os.path.exists(db_path):
+        return False
+
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path, timeout=30)
+        conn.execute("PRAGMA busy_timeout = 30000")
+        # Returns (busy, wal_frames, checkpointed_frames); busy=1 means another
+        # connection blocked it and some writes may still be only in the -wal file
+        busy, wal_frames, checkpointed = conn.execute(
+            "PRAGMA wal_checkpoint(TRUNCATE)"
+        ).fetchone()
+    except sqlite3.Error as e:
+        logging.error("Exception on checkpoint_db(): %s", describe_error(e))
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+    if busy:
+        logging.warning(
+            "WAL checkpoint was blocked: %s of %s frames copied into %s",
+            checkpointed,
+            wal_frames,
+            db_path,
+        )
+        return False
+    logging.info("WAL checkpoint complete; all writes are in %s", db_path)
+    return True
 
 
 if __name__ == "__main__":
