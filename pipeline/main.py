@@ -323,7 +323,8 @@ def email_newsletter(newsletter_html, sender_email, receiver_email, newsletter_i
 
     except (smtplib.SMTPException, OSError, sqlite3.Error) as e:
         logging.error(
-            "Exception on email_newsletter(): Failed to send email. Error: %s", describe_error(e)
+            "Exception on email_newsletter(): Failed to send email. Error: %s",
+            describe_error(e),
         )
         return False
 
@@ -394,7 +395,8 @@ def build_podcast_episode(podcast_id):
         # edge-tts calls an external TTS service
         # treat any failure as a skip-and-log
         logging.error(
-            "Exception on build_podcast_episode(): Failed to generate audio: %s", describe_error(e)
+            "Exception on build_podcast_episode(): Failed to generate audio: %s",
+            describe_error(e),
         )
         return None
 
@@ -441,7 +443,8 @@ def upload_podcast_episode(podcast_ep_path):
         _s3_upload_file(s3, podcast_ep_path, s3_key, "audio/mpeg")
     except (ClientError, S3UploadFailedError, OSError) as e:
         logging.error(
-            "Exception on upload_podcast_episode(): Failed to upload file: %s", describe_error(e)
+            "Exception on upload_podcast_episode(): Failed to upload file: %s",
+            describe_error(e),
         )
         return None
 
@@ -459,7 +462,8 @@ def upload_podcast_episode(podcast_ep_path):
             return None
     except requests.exceptions.RequestException as e:
         logging.error(
-            "Exception on upload_podcast_episode(): Failed to verify URL: %s", describe_error(e)
+            "Exception on upload_podcast_episode(): Failed to verify URL: %s",
+            describe_error(e),
         )
         return None
 
@@ -674,7 +678,8 @@ def upload_rss_to_s3(feed_path):
         _s3_upload_file(s3, feed_path, RSS_S3_KEY, "application/rss+xml")
     except (ClientError, S3UploadFailedError, OSError) as e:
         logging.error(
-            "Exception on upload_rss_to_s3(): Failed to upload RSS feed: %s", describe_error(e)
+            "Exception on upload_rss_to_s3(): Failed to upload RSS feed: %s",
+            describe_error(e),
         )
         return None
 
@@ -690,7 +695,8 @@ def upload_rss_to_s3(feed_path):
             )
     except requests.exceptions.RequestException as e:
         logging.error(
-            "Exception on upload_rss_to_s3(): Failed to verify URL: %s", describe_error(e)
+            "Exception on upload_rss_to_s3(): Failed to verify URL: %s",
+            describe_error(e),
         )
 
     return RSS_FEED_URL
@@ -831,6 +837,21 @@ def _publish_digest(dailyrun_id, preferences, failures):
             failures.append(podcast_failure)
 
 
+def already_succeeded_today() -> bool:
+    # check for a successful dailyRun entry in the database with today's date
+    """True if a run already finished SUCCESS today (same clock as dailyRun.started_at)."""
+    today = datetime.datetime.now().date().isoformat()
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM dailyRun WHERE status = ? AND started_at LIKE ? LIMIT 1",
+            (StatusEnum.SUCCESS.value, f"{today}%"),
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
 def main():
     """Run the full daily pipeline: fetch, filter, summarize, and publish."""
     dailyrun_id = None
@@ -843,6 +864,12 @@ def main():
         logging.info("Starting daily pipeline...")
         # initialize database
         init_db()
+
+        # if successful run already exists today, skip the rest of the pipeline
+        if already_succeeded_today() and os.getenv("FORCE_RUN") != "1":
+            logging.info("A successful run already exists for today; nothing to do.")
+            return
+
         # get user preferences from config.json
         preferences = read_config_json("config.json")
 

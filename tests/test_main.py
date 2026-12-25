@@ -311,9 +311,7 @@ def test_select_top_papers_skips_llm_when_under_limit(monkeypatch):
     monkeypatch.setattr(agents, "Agent", agent_cls)
     papers = [make_paper("p1"), make_paper("p2")]
 
-    top, ids = agents._select_top_papers(
-        papers, 2, "learn", ["python"]
-    )
+    top, ids = agents._select_top_papers(papers, 2, "learn", ["python"])
 
     assert top == papers
     assert ids == ["p1", "p2"]
@@ -330,9 +328,7 @@ def test_select_top_papers_returns_llm_selection(monkeypatch):
     monkeypatch.setattr(agents, "get_model", mock.MagicMock())
     papers = [make_paper(f"p{i}") for i in range(1, 5)]
 
-    top, ids = agents._select_top_papers(
-        papers, 2, "learn", ["python"]
-    )
+    top, ids = agents._select_top_papers(papers, 2, "learn", ["python"])
 
     assert ids == ["p3", "p1"]
     assert [p.arxiv_id for p in top] == ["p3", "p1"]
@@ -354,9 +350,7 @@ def test_select_top_papers_raises_stage_error_on_llm_failure(
     papers = [make_paper(f"p{i}") for i in range(5)]
 
     with pytest.raises(StageError) as exc_info:
-        agents._select_top_papers(
-            papers, 2, "learn", ["python"]
-        )
+        agents._select_top_papers(papers, 2, "learn", ["python"])
     assert exc_info.value.stage == "filter_papers"
 
 
@@ -459,9 +453,7 @@ def test_finish_daily_run_does_not_raise_on_database_error(monkeypatch):
         "update_row_db",
         mock.MagicMock(side_effect=sqlite3.OperationalError("locked")),
     )
-    utils.finish_daily_run(
-        RUN_ID, StatusEnum.SUCCESS, datetime.datetime.now()
-    )
+    utils.finish_daily_run(RUN_ID, StatusEnum.SUCCESS, datetime.datetime.now())
 
 
 @pytest.mark.parametrize(
@@ -490,9 +482,7 @@ def test_publish_podcast_reports_failing_step(monkeypatch, failing_step, expecte
     monkeypatch.setattr(main_mod, "update_row_db", mock.MagicMock())
     monkeypatch.setattr(main_mod, "REGION", "ca-central-1")
 
-    assert (
-        main_mod._publish_podcast(RUN_ID) == expected
-    )
+    assert main_mod._publish_podcast(RUN_ID) == expected
 
     order = list(steps)
     if failing_step:
@@ -515,7 +505,9 @@ def test_upload_steps_do_not_touch_bucket_setup(monkeypatch):
     s3 = mock.MagicMock()
     monkeypatch.setattr(main_mod.boto3, "client", mock.MagicMock(return_value=s3))
     monkeypatch.setattr(
-        main_mod.requests, "head", mock.MagicMock(return_value=SimpleNamespace(status_code=200))
+        main_mod.requests,
+        "head",
+        mock.MagicMock(return_value=SimpleNamespace(status_code=200)),
     )
 
     main_mod.upload_podcast_episode("/tmp/ep.mp3")
@@ -659,7 +651,9 @@ def _s3_upload_failed(code, status):
         try:
             raise _aws_error(code, status)
         except ClientError as e:
-            raise S3UploadFailedError(f"Failed to upload: {e}")  # pylint: disable=raise-missing-from
+            raise S3UploadFailedError(
+                f"Failed to upload: {e}"
+            )  from e
     except S3UploadFailedError as wrapped:
         return wrapped
 
@@ -797,9 +791,7 @@ def test_main_success(pipeline_env):
     assert row["status"] == "success"
     assert row["error_message"] is None
     pipeline_env.email_newsletter.assert_called_once()
-    pipeline_env._publish_podcast.assert_called_once_with(
-        RUN_ID
-    )
+    pipeline_env._publish_podcast.assert_called_once_with(RUN_ID)
 
 
 @pytest.mark.parametrize(
@@ -866,9 +858,7 @@ def test_main_partial_lists_every_failure(pipeline_env):
     """Several non-fatal failures are all recorded in error_message."""
     pipeline_env.llm.summarize_papers.return_value = 1
     pipeline_env.email_newsletter.return_value = False
-    pipeline_env._publish_podcast.return_value = (
-        "podcast: failed to generate RSS feed"
-    )
+    pipeline_env._publish_podcast.return_value = "podcast: failed to generate RSS feed"
     row = run_main(pipeline_env)
     assert row["status"] == "partial"
     assert row["error_message"] == (
@@ -993,12 +983,17 @@ def _invalid_config_error():
             "SMTPRecipientsRefused (SMTP 550)",
         ),
         (
-            smtplib.SMTPAuthenticationError(535, f"bad login for {SECRET_EMAIL}".encode()),
+            smtplib.SMTPAuthenticationError(
+                535, f"bad login for {SECRET_EMAIL}".encode()
+            ),
             "SMTPAuthenticationError (SMTP 535)",
         ),
         (_model_http_401(), "ModelHTTPError (HTTP 401)"),
         (_aws_error("AccessDenied", 403), "ClientError (AccessDenied, HTTP 403)"),
-        (_s3_upload_failed("NoSuchBucket", 404), "S3UploadFailedError (NoSuchBucket, HTTP 404)"),
+        (
+            _s3_upload_failed("NoSuchBucket", 404),
+            "S3UploadFailedError (NoSuchBucket, HTTP 404)",
+        ),
         (_http_error(404), "HTTPError (HTTP 404)"),
         (
             StageError("filter_papers", f"agent failed: {SECRET_KEY}"),
@@ -1006,7 +1001,10 @@ def _invalid_config_error():
         ),
         (_invalid_config_error(), "ValidationError"),
         (RuntimeError(f"boom {SECRET_EMAIL}"), "RuntimeError"),
-        (sqlite3.OperationalError("database is locked"), "OperationalError (database is locked)"),
+        (
+            sqlite3.OperationalError("database is locked"),
+            "OperationalError (database is locked)",
+        ),
     ],
 )
 def test_describe_error_never_includes_the_message(exc, expected):
@@ -1051,7 +1049,12 @@ def test_redacting_filter_scrubs_secrets_and_traceback_messages(monkeypatch):
 
     output = _emit_through_redacting_handler("third_party_lib", emit)
 
-    for secret in (SECRET_EMAIL, SECRET_KEY, "hunter2-app-password", "AKIAABCDEFGHIJKLMNOP"):
+    for secret in (
+        SECRET_EMAIL,
+        SECRET_KEY,
+        "hunter2-app-password",
+        "AKIAABCDEFGHIJKLMNOP",
+    ):
         assert secret not in output
     assert "[REDACTED]" in output
     # the traceback keeps file/line/function for debugging, but not the message

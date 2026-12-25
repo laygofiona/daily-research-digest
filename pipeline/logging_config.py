@@ -42,7 +42,9 @@ SECRET_ENV_VARS = (
 # patterns for secrets whose exact value we may not know
 SECRET_PATTERNS = (
     re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+"),  # e-mail addresses
-    re.compile(r"\bsk-[A-Za-z0-9_*.-]{6,}"),  # OpenAI-style keys, incl. masked "sk-...abcd"
+    re.compile(
+        r"\bsk-[A-Za-z0-9_*.-]{6,}"
+    ),  # OpenAI-style keys, incl. masked "sk-...abcd"
     re.compile(r"\b(AKIA|ASIA)[A-Z0-9]{16}\b"),  # AWS access key IDs
     re.compile(r"(?i)\b(bearer|authorization:?)\s+\S+"),  # auth headers
 )
