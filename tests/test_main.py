@@ -653,7 +653,7 @@ def _s3_upload_failed(code, status):
         except ClientError as e:
             raise S3UploadFailedError(
                 f"Failed to upload: {e}"
-            )  # pylint: disable=raise-missing-from
+            )  from e
     except S3UploadFailedError as wrapped:
         return wrapped
 
