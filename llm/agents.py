@@ -149,7 +149,8 @@ def _select_top_papers(papers, papers_per_digest, user_intention, keywords):
         # and validation errors. Raise so the run is marked FAILED instead of
         # looking like a day with no new papers.
         logging.error(
-            "Exception on filter_papers(): Initializing filtering agent %s", describe_error(e)
+            "Exception on filter_papers(): Initializing filtering agent %s",
+            describe_error(e),
         )
         raise StageError(
             "filter_papers", f"Failed to initialize paper-ranking agent: {e}"
@@ -195,7 +196,8 @@ def _save_filtered_run(papers, selected_ids):
             save_to_db(paper, "papers")
         except sqlite3.Error as e:
             logging.error(
-                "Exception on filter_papers(): Saving layer3_papers to DB: %s", describe_error(e)
+                "Exception on filter_papers(): Saving layer3_papers to DB: %s",
+                describe_error(e),
             )
 
     dailyrun_id = generate_time_id()
@@ -210,7 +212,10 @@ def _save_filtered_run(papers, selected_ids):
         # save the dailyRun row to the database dailyRun table
         save_to_db(daily_run, "dailyRun")
     except sqlite3.Error as e:
-        logging.error("Exception on filter_papers(): Creating daily_run row: %s", describe_error(e))
+        logging.error(
+            "Exception on filter_papers(): Creating daily_run row: %s",
+            describe_error(e),
+        )
 
     # return the dailyrun_id so it can be used for subsequent steps in the pipeline
     return dailyrun_id
@@ -247,7 +252,9 @@ class LLMClient:
         try:
             papers_list = get_papers(dailyrun_id)
         except sqlite3.Error as e:
-            logging.error("Exception on summarize_papers(): Loading papers: %s", describe_error(e))
+            logging.error(
+                "Exception on summarize_papers(): Loading papers: %s", describe_error(e)
+            )
             return None
         if not papers_list:
             logging.warning(
@@ -290,7 +297,7 @@ class LLMClient:
                     f"Here is the full text of the paper:\n\n{pdf_text}\n\n"
                     "Understand it thoroughly and write a less than 150 word summary and "
                     "less than 150 word why_relevant section."
-                    f"Must use the following tone: {tone}. Stick to strict word count!"
+                    f"Must use the following tone: {tone}. Stick to strict word count!",
                 )
 
                 summary_data = result.output.ai_summary
@@ -471,7 +478,8 @@ class LLMClient:
             )
         except Exception as e:  # pylint: disable=broad-exception-caught
             logging.error(
-                "Exception on generate_podcast_script(): Initializing agent %s", describe_error(e)
+                "Exception on generate_podcast_script(): Initializing agent %s",
+                describe_error(e),
             )
             return
 

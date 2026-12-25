@@ -81,7 +81,7 @@ def _make_public_read(s3, bucket_name):
                 "Resource": [
                     f"arn:aws:s3:::{bucket_name}/podcasts/*",
                     f"arn:aws:s3:::{bucket_name}/podcast/*",
-                    f"arn:aws:s3:::{bucket_name}/rss/*"
+                    f"arn:aws:s3:::{bucket_name}/rss/*",
                 ],
             }
         ],
