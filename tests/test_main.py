@@ -19,6 +19,7 @@ import re
 import shutil
 import smtplib
 import sqlite3
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest import mock
 
@@ -32,6 +33,7 @@ from botocore.exceptions import ClientError, NoCredentialsError
 from openai import OpenAI, OpenAIError
 from dotenv import load_dotenv
 from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior, UserError
+from pydantic_ai.usage import RunUsage
 
 from llm import agents
 from pipeline import database
@@ -40,8 +42,10 @@ from pipeline import retry as retry_mod
 from pipeline import logging_config
 from pipeline import schedule
 from pipeline import utils
-from pipeline.database import init_db, save_to_db
+from pipeline.database import init_db, save_to_db, update_row_db
 from pipeline.errors import StageError
+from pipeline.logging_config import describe_error
+from pipeline.metrics import llmMetrics, runMetrics
 from pipeline.models import DailyRun, Paper, Preferences, StatusEnum
 
 load_dotenv()
@@ -211,6 +215,38 @@ def test_get_papers_returns_only_the_runs_papers():
 
     assert sorted(p["arxiv_id"] for p in papers) == ["p1", "p2"]
     assert all(isinstance(p, dict) for p in papers)
+
+
+@pytest.mark.usefixtures("db")
+def test_filter_papers_picks_unsummarized_papers_again():
+    """Papers saved without a summary can be selected again; summarized ones can't."""
+    for arxiv_id, summary in (("done", "a summary"), ("failed", None), ("empty", "")):
+        paper = make_paper(arxiv_id)
+        paper.ai_summary = summary
+        save_to_db(paper, "papers")
+    candidates = [make_paper(pid) for pid in ("done", "failed", "empty", "new")]
+
+    run_id = agents.LLMClient.filter_papers(candidates, ["python"], 5, "learn")
+
+    selected = [p["arxiv_id"] for p in utils.get_papers(run_id)]
+    assert selected == ["failed", "empty", "new"]
+
+
+@pytest.mark.usefixtures("db")
+def test_drop_unsummarized_papers_only_touches_this_run():
+    """Papers missing either text are dropped; other runs' papers are left alone."""
+    create_run(paper_ids=["full", "half", "none"])
+    save_to_db(make_paper("other"), "papers")
+    update_row_db("ai_summary", "text", "full", "papers")
+    update_row_db("ai_why_relevant", "text", "full", "papers")
+    update_row_db("ai_summary", "text", "half", "papers")
+
+    assert utils.drop_unsummarized_papers(RUN_ID) == (["half", "none"], ["full"])
+
+    assert [p["arxiv_id"] for p in utils.get_papers(RUN_ID)] == ["full"]
+    with sqlite3.connect("app.db") as conn:
+        left = {row[0] for row in conn.execute("SELECT arxiv_id FROM papers")}
+    assert left == {"full", "other"}
 
 
 @pytest.mark.usefixtures("db")
@@ -746,6 +782,17 @@ def fixture_pipeline_env(db, monkeypatch):
     llm.filter_papers.side_effect = fake_filter_papers
     llm.summarize_papers.return_value = 0
 
+    def fake_summarize_papers(*_args, **_kwargs):
+        # write summaries for all but the last return_value papers (None: for no paper)
+        failed = llm.summarize_papers.return_value
+        done = [] if failed is None else ["p1", "p2"][: 2 - failed]
+        for pid in done:
+            for col in ("ai_summary", "ai_why_relevant"):
+                update_row_db(col, "text", pid, "papers")
+        return mock.DEFAULT  # i.e. return_value
+
+    llm.summarize_papers.side_effect = fake_summarize_papers
+
     fakes = SimpleNamespace(
         llm=llm,
         read_config_json=mock.MagicMock(return_value=make_prefs()),
@@ -797,18 +844,36 @@ def test_main_success(pipeline_env):
 @pytest.mark.parametrize(
     "summarize_result, expected_message",
     [
-        (2, "papers: 2 failed to summarize"),
-        (None, "papers: summarization step could not run"),
+        (2, "2 of 2 failed to summarize (p1, p2)"),
+        (None, "summarization step could not run"),
     ],
 )
-def test_main_partial_when_papers_fail(
+def test_main_failed_when_no_paper_summarized(
     pipeline_env, summarize_result, expected_message
 ):
-    """Paper summarization failures make the run PARTIAL but it still publishes."""
+    """No paper summarized at all: the run is FAILED and nothing is sent."""
     pipeline_env.llm.summarize_papers.return_value = summarize_result
     row = run_main(pipeline_env)
-    assert row["status"] == "partial"
-    assert row["error_message"] == expected_message
+    assert row["status"] == "failed"
+    assert row["error_message"] == (
+        f"StageError: Stage 'summarize_papers' failed: {expected_message}."
+    )
+    pipeline_env.llm.generate_newsletter_content.assert_not_called()
+    pipeline_env.email_newsletter.assert_not_called()
+    pipeline_env._publish_podcast.assert_not_called()
+
+
+def test_main_success_when_some_papers_summarized(pipeline_env):
+    """One of two papers summarized: SUCCESS, with the failure in error_message."""
+    pipeline_env.llm.summarize_papers.return_value = 1
+    row = run_main(pipeline_env)
+    assert row["status"] == "success"
+    assert row["error_message"] == "papers: 1 of 2 failed to summarize (p2)"
+    # the failed paper is gone from the run (newsletter, podcast) and the papers table
+    assert [p["arxiv_id"] for p in utils.get_papers(RUN_ID)] == ["p1"]
+    assert json.loads(row["papers_ids"]) == ["p1"]
+    with sqlite3.connect(pipeline_env.db) as conn:
+        assert conn.execute("SELECT arxiv_id FROM papers").fetchall() == [("p1",)]
     pipeline_env.email_newsletter.assert_called_once()
     pipeline_env._publish_podcast.assert_called_once()
 
@@ -862,7 +927,7 @@ def test_main_partial_lists_every_failure(pipeline_env):
     row = run_main(pipeline_env)
     assert row["status"] == "partial"
     assert row["error_message"] == (
-        "papers: 1 failed to summarize; newsletter: failed to send email; "
+        "papers: 1 of 2 failed to summarize (p2); newsletter: failed to send email; "
         "podcast: failed to generate RSS feed"
     )
 
@@ -883,12 +948,12 @@ def test_main_failed_when_newsletter_content_fails(pipeline_env):
 
 def test_main_failed_keeps_earlier_failures_in_message(pipeline_env):
     """When a later step raises, earlier non-fatal failures are kept in the message."""
-    pipeline_env.llm.summarize_papers.return_value = 3
+    pipeline_env.llm.summarize_papers.return_value = 1
     pipeline_env.email_newsletter.side_effect = RuntimeError("boom")
     row = run_main(pipeline_env)
     assert row["status"] == "failed"
     assert row["error_message"] == (
-        "RuntimeError: boom (earlier failures: papers: 3 failed to summarize)"
+        "RuntimeError: boom (earlier failures: papers: 1 of 2 failed to summarize (p2))"
     )
 
 
@@ -1123,3 +1188,86 @@ def test_write_crontab_reads_delivery_time_from_config(tmp_path):
 
     assert scheduled == datetime.time(21, 30)
     assert f"30 21 * * * {schedule.PIPELINE_COMMAND}" in crontab_path.read_text()
+
+
+# ---------------------------------------------------------------------------
+# pipeline.metrics
+# ---------------------------------------------------------------------------
+
+
+def fake_usage(cost):
+    """RunUsage of one LLM call with fixed token counts."""
+    return RunUsage(requests=1, input_tokens=100, output_tokens=20, cost=cost)
+
+
+@pytest.mark.usefixtures("db")
+def test_summarize_papers_adds_up_usage_of_every_call(monkeypatch):
+    """One LLM call per paper: tokens and cost are summed, unknown prices counted."""
+    create_run(paper_ids=["p1", "p2"])
+    results = [fake_summary_result(), fake_summary_result()]
+    results[0].usage = fake_usage(Decimal("0.25"))
+    results[1].usage = fake_usage(None)
+    agent = mock.MagicMock()
+    agent.run_sync.side_effect = results
+    monkeypatch.setattr(agents, "Agent", mock.MagicMock(return_value=agent))
+    monkeypatch.setattr(agents, "get_model", lambda: "openai:test")
+    monkeypatch.setattr(agents, "_extract_pdf_text_from_url", lambda url: "pdf text")
+    metric = llmMetrics("summarize_papers")
+
+    failed = agents.LLMClient.summarize_papers(RUN_ID, "learn", "casual", metric)
+
+    assert failed == 0
+    assert (metric.input_tokens, metric.output_tokens) == (200, 40)
+    assert (metric.total_tokens, metric.total_requests) == (240, 2)
+    assert (metric.total_cost, metric.unpriced_calls) == (0.25, 1)
+    assert metric.model == "openai:test"
+    assert metric.time_taken > 0
+
+
+def test_stage_collects_each_error_once():
+    """Logged errors are collected; the StageError that wraps one is not counted again."""
+    metrics = runMetrics()
+    with pytest.raises(StageError):
+        with metrics.stage("fetch"):
+            try:
+                raise _http_error(503)
+            except requests.HTTPError as e:
+                logging.error("Exception on fetch(): %s", describe_error(e))
+                raise StageError("fetch", "could not fetch") from e
+    with pytest.raises(ValueError):
+        with metrics.stage("parse"):
+            raise ValueError(SECRET_EMAIL)
+    logging.error("outside any stage")
+
+    [logged, raised] = metrics.error_metrics
+    assert (logged.stage_name, logged.status_code) == ("fetch", 503)
+    assert logged.function_name == "test_stage_collects_each_error_once"
+    assert (raised.stage_name, raised.error_message) == ("parse", "ValueError")
+
+
+def test_main_prints_metrics(pipeline_env, capsys):
+    """The console summary has the paper counts, total cost, stages and errors."""
+
+    def fake_newsletter(*_args, llm_metric, **_kwargs):
+        llm_metric.record_usage(fake_usage(Decimal("0.5")), "openai:test")
+
+    def fail_publish(_dailyrun_id):
+        logging.error("Exception on upload(): failed")
+        return "podcast: failed"
+
+    pipeline_env.llm.generate_newsletter_content.side_effect = fake_newsletter
+    pipeline_env.llm.summarize_papers.return_value = 1
+    pipeline_env._publish_podcast.side_effect = fail_publish
+    run_main(pipeline_env)
+
+    out = capsys.readouterr().out
+    assert "Papers: 2 fetched, 2 selected, 1 summarized" in out
+    assert "Total LLM cost: $0.500000" in out
+    assert "Errors: 1\n  [publish_podcast] fail_publish:" in out
+
+
+def test_main_does_not_record_a_run_when_already_succeeded(pipeline_env):
+    """A second run on the same day does nothing and adds no dailyRun row."""
+    run_main(pipeline_env)
+    run_main(pipeline_env)  # asserts there is still exactly one row
+    pipeline_env.fetch_papers.assert_called_once()
