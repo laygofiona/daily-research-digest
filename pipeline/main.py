@@ -786,10 +786,10 @@ def _summarize_papers(dailyrun_id, preferences, run_metrics):
         preferences.tone,
         llm_metric=run_metrics.llm_metrics["summarize_papers"],
     )
-    
+
     if result is None:
         raise StageError("summarize_papers", "summarization step could not run")
-        
+
     try:
         dropped, kept = drop_unsummarized_papers(dailyrun_id)
     except sqlite3.Error as e:
@@ -799,7 +799,6 @@ def _summarize_papers(dailyrun_id, preferences, run_metrics):
         ) from e
     run_metrics.papers_summarized = len(kept)
 
-    
     if not dropped:
         return None
     message = (
@@ -995,9 +994,9 @@ def _run_pipeline(started_at, run_metrics):
     finally:
         with run_metrics.stage("finish_daily_run"):
             finish_daily_run(dailyrun_id, status, started_at, error_message)
-            
-        logging.info("Daily pipeline completed with status %s.", status.value)
-        return status
+
+    logging.info("Daily pipeline completed with status %s.", status.value)
+    return status
 
 
 def main():

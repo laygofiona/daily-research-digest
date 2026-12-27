@@ -102,16 +102,20 @@ def _get_new_papers(papers):
     new_papers = []
     for paper in papers:
         try:
-            # check if the paper with the same arxiv_id is already in the database and check if it has an ai_summary
-            # take a paper from the db that has the same arxiv_id and an populated or valid ai_summary
+            # check if the paper with the same arxiv_id is already in the database
+            # and check if it has an ai_summary
+            # take a paper from the db that has the same arxiv_id
+            # and an populated or valid ai_summary
             cursor.execute(
                 "SELECT 1 FROM papers WHERE arxiv_id = ? "
-                "AND ai_summary IS NOT NULL AND ai_summary != '' AND ai_why_relevant IS NOT NULL AND ai_why_relevant != ''",
+                "AND ai_summary IS NOT NULL AND ai_summary != '' "
+                "AND ai_why_relevant IS NOT NULL AND ai_why_relevant != ''",
                 (str(paper.arxiv_id),),
             )
             # no result: the paper is not in the database yet, or has no summary
             # if we do not have a complete paper, then analyze
-            # if we do not have a paper with the same id that already has a summary and why relevant section, then we need to analyse it
+            # if we do not have a paper with the same id that already has a summary
+            # and why relevant section, then we need to analyse it
             if not cursor.fetchone():
                 new_papers.append(paper)
         except sqlite3.Error as e:

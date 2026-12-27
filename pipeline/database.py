@@ -26,8 +26,7 @@ def init_db(db_path: str = "app.db"):
     conn.execute("PRAGMA journal_mode = WAL")
 
     # Create table for reddit posts, podcast episodes, newsletters, and daily runs
-    cursor.executescript(
-        """
+    cursor.executescript("""
         CREATE TABLE IF NOT EXISTS papers (
             arxiv_id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
@@ -73,8 +72,7 @@ def init_db(db_path: str = "app.db"):
             podcast_id INTEGER,
             papers_ids TEXT
         );
-    """
-    )
+    """)
 
     conn.commit()
     conn.close()
