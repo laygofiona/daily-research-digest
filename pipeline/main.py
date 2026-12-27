@@ -1,5 +1,7 @@
 """End-to-end daily pipeline: fetch papers, summarize, and publish newsletter/podcast."""
 
+# pylint: disable=too-many-lines
+
 import asyncio
 import datetime
 import json
@@ -31,9 +33,15 @@ from llm.agents import LLMClient
 from pipeline.database import checkpoint_db, get_connection, init_db, update_row_db
 from pipeline.errors import StageError
 from pipeline.logging_config import configure_logging, describe_error
+from pipeline.metrics import runMetrics
 from pipeline.models import Paper, Preferences, StatusEnum
 from pipeline.retry import with_retry
-from pipeline.utils import finish_daily_run, get_id, get_papers
+from pipeline.utils import (
+    drop_unsummarized_papers,
+    finish_daily_run,
+    get_id,
+    get_papers,
+)
 
 WAIT_TIME = 5  # seconds
 
@@ -72,6 +80,14 @@ PODCAST_NAMESPACE_GUID_SEED = uuid.UUID("ead4c236-bf58-58c6-a2c6-a6b28d128cb6")
 configure_logging()
 
 REQUEST_TIMEOUT = 10  # seconds
+
+# functions in llm/agents.py that call an LLM; each gets an entry in the run's llm_metrics
+LLM_FUNCTION_NAMES = [
+    "_select_top_papers",
+    "summarize_papers",
+    "generate_newsletter_content",
+    "generate_podcast_script",
+]
 
 # Utility functions
 
@@ -755,22 +771,46 @@ def _publish_podcast(dailyrun_id):
     return None
 
 
-def _summarize_papers(dailyrun_id, preferences):
-    """Summarize the run's papers. Returns a failure description, or None."""
+def _summarize_papers(dailyrun_id, preferences, run_metrics):
+    """Summarize the run's papers. Returns a warning if only some failed, or None.
+
+    Papers that failed are removed from the run and the database. Raises StageError
+    if no paper could be summarized: there is no digest to send, so the run is FAILED.
+    """
     logging.info(
         "Summarizing papers to populate ai_summary and ai_why_relevant fields ..."
     )
-    failed_papers = LLMClient.summarize_papers(
-        dailyrun_id, preferences.user_intention, preferences.tone
+    result = LLMClient.summarize_papers(
+        dailyrun_id,
+        preferences.user_intention,
+        preferences.tone,
+        llm_metric=run_metrics.llm_metrics["summarize_papers"],
     )
-    if failed_papers is None:
-        return "papers: summarization step could not run"
-    if failed_papers > 0:
-        return f"papers: {failed_papers} failed to summarize"
-    return None
+
+    if result is None:
+        raise StageError("summarize_papers", "summarization step could not run")
+
+    try:
+        dropped, kept = drop_unsummarized_papers(dailyrun_id)
+    except sqlite3.Error as e:
+        # carrying on could publish papers that have no summary
+        raise StageError(
+            "summarize_papers", f"could not remove unsummarized papers: {e}"
+        ) from e
+    run_metrics.papers_summarized = len(kept)
+
+    if not dropped:
+        return None
+    message = (
+        f"{len(dropped)} of {len(dropped) + len(kept)} failed to summarize "
+        f"({', '.join(dropped)})"
+    )
+    if not kept:
+        raise StageError("summarize_papers", message)
+    return f"papers: {message}"
 
 
-def _generate_podcast_script(dailyrun_id, preferences):
+def _generate_podcast_script(dailyrun_id, preferences, run_metrics):
     """Generate the podcast script. Returns a failure description, or None.
 
     A script failure only loses today's podcast, so it is not fatal to the run.
@@ -778,7 +818,10 @@ def _generate_podcast_script(dailyrun_id, preferences):
     logging.info("Generating podcast script...")
     try:
         LLMClient.generate_podcast_script(
-            dailyrun_id, preferences.tone, preferences.user_intention
+            dailyrun_id,
+            preferences.tone,
+            preferences.user_intention,
+            llm_metric=run_metrics.llm_metrics["generate_podcast_script"],
         )
     except StageError as e:
         logging.error("Exception on main(): %s", describe_error(e))
@@ -806,33 +849,42 @@ def _send_newsletter(dailyrun_id):
     return None
 
 
-def _publish_digest(dailyrun_id, preferences, failures):
+def _publish_digest(dailyrun_id, preferences, failures, warnings, run_metrics):
     """Summarize the papers, then produce and send the newsletter and podcast.
 
-    Non-fatal step failures are appended to failures (so main() still has them if
-    a later step raises); a StageError from newsletter content generation is fatal
-    and propagates.
+    Non-fatal step failures are appended to failures, and problems that don't affect
+    the run's status to warnings (so main() still has them if a later step raises);
+    a StageError from summarization (no paper summarized) or newsletter content
+    generation is fatal and propagates.
     """
-    summarize_failure = _summarize_papers(dailyrun_id, preferences)
-    if summarize_failure:
-        failures.append(summarize_failure)
+    with run_metrics.stage("summarize_papers"):
+        summarize_warning = _summarize_papers(dailyrun_id, preferences, run_metrics)
+    if summarize_warning:
+        warnings.append(summarize_warning)
 
     logging.info("Generating newsletter content...")
-    LLMClient.generate_newsletter_content(
-        dailyrun_id, preferences.tone, preferences.user_intention
-    )
+    with run_metrics.stage("generate_newsletter_content"):
+        LLMClient.generate_newsletter_content(
+            dailyrun_id,
+            preferences.tone,
+            preferences.user_intention,
+            llm_metric=run_metrics.llm_metrics["generate_newsletter_content"],
+        )
 
-    script_failure = _generate_podcast_script(dailyrun_id, preferences)
+    with run_metrics.stage("generate_podcast_script"):
+        script_failure = _generate_podcast_script(dailyrun_id, preferences, run_metrics)
     if script_failure:
         failures.append(script_failure)
 
-    newsletter_failure = _send_newsletter(dailyrun_id)
+    with run_metrics.stage("send_newsletter"):
+        newsletter_failure = _send_newsletter(dailyrun_id)
     if newsletter_failure:
         failures.append(newsletter_failure)
 
     # without a script there is no episode to build, so skip publishing
     if not script_failure:
-        podcast_failure = _publish_podcast(dailyrun_id)
+        with run_metrics.stage("publish_podcast"):
+            podcast_failure = _publish_podcast(dailyrun_id)
         if podcast_failure:
             failures.append(podcast_failure)
 
@@ -852,45 +904,60 @@ def already_succeeded_today() -> bool:
         conn.close()
 
 
-def main():
-    """Run the full daily pipeline: fetch, filter, summarize, and publish."""
+def _run_pipeline(started_at, run_metrics):
+    """Run every pipeline step and record the outcome on the dailyRun row.
+
+    Returns the run's final status, or None if there was nothing to do because a
+    successful run already exists for today.
+    """
     dailyrun_id = None
-    started_at = datetime.datetime.now()
     # steps that failed without raising; any entry makes the run PARTIAL
     failures: list[str] = []
+    # problems recorded in error_message that don't change the run's status
+    warnings: list[str] = []
     status = StatusEnum.FAILED
     error_message = None
+
     try:
         logging.info("Starting daily pipeline...")
-        # initialize database
-        init_db()
+        with run_metrics.stage("setup"):
+            # initialize database
+            init_db()
 
-        # if successful run already exists today, skip the rest of the pipeline
-        if already_succeeded_today() and os.getenv("FORCE_RUN") != "1":
-            logging.info("A successful run already exists for today; nothing to do.")
-            return
+            # if successful run already exists today, skip the rest of the pipeline
+            if already_succeeded_today() and os.getenv("FORCE_RUN") != "1":
+                logging.info(
+                    "A successful run already exists for today; nothing to do."
+                )
+                return None
 
-        # get user preferences from config.json
-        preferences = read_config_json("config.json")
+            # get user preferences from config.json
+            preferences = read_config_json("config.json")
 
         logging.info("Executing fetch_papers()...")
-        # Get latest arXiv papers + their details from today, per config.json's categories/keywords
-        papers: list[Paper] = fetch_papers(
-            preferences.arxiv_categories,
-            preferences.keywords,
-            preferences.max_papers_fetched_per_category,
-        )
+        # Get latest arXiv papers + their details from today,
+        # per config.json's categories/keywords
+        with run_metrics.stage("fetch_papers"):
+            papers: list[Paper] = fetch_papers(
+                preferences.arxiv_categories,
+                preferences.keywords,
+                preferences.max_papers_fetched_per_category,
+            )
+        run_metrics.papers_fetched = len(papers)
         logging.info("Papers fetched!")
 
         # FILTER PAPERS to get top N (papers_per_digest) ready, store in database table papers
         logging.info("Filtering papers...")
-        dailyrun_id = LLMClient.filter_papers(
-            papers,
-            preferences.keywords,
-            preferences.papers_per_digest,
-            preferences.user_intention,
-        )
-        selected_papers = get_papers(dailyrun_id)
+        with run_metrics.stage("filter_papers"):
+            dailyrun_id = LLMClient.filter_papers(
+                papers,
+                preferences.keywords,
+                preferences.papers_per_digest,
+                preferences.user_intention,
+                llm_metric=run_metrics.llm_metrics["_select_top_papers"],
+            )
+            selected_papers = get_papers(dailyrun_id)
+        run_metrics.papers_selected = len(selected_papers)
         logging.info(
             "Papers filtered! %s of up to %s were selected.",
             len(selected_papers),
@@ -898,37 +965,53 @@ def main():
         )
 
         # nothing new to report: finish the run without sending an email or podcast
-        # (the finally block records the status)
-        if not selected_papers:
+        if selected_papers:
+            _publish_digest(dailyrun_id, preferences, failures, warnings, run_metrics)
+            error_message = "; ".join(warnings + failures) or None
+        else:
             logging.info(
                 "No new papers selected today; skipping newsletter and podcast."
             )
-            status = StatusEnum.SUCCESS
             error_message = "no new papers"
-            return
-
-        _publish_digest(dailyrun_id, preferences, failures)
 
         if failures:
             status = StatusEnum.PARTIAL
-            error_message = "; ".join(failures)
             logging.warning("Daily pipeline partially failed: %s", error_message)
         else:
             status = StatusEnum.SUCCESS
+            if warnings:
+                logging.warning(
+                    "Daily pipeline succeeded with warnings: %s", error_message
+                )
     except Exception as e:  # pylint: disable=broad-exception-caught
         logging.exception("Exception on main(): %s", describe_error(e))
         status = StatusEnum.FAILED
         error_message = f"{type(e).__name__}: {e}"
-        if failures:
-            error_message += " (earlier failures: " + "; ".join(failures) + ")"
+        if warnings or failures:
+            error_message += (
+                " (earlier failures: " + "; ".join(warnings + failures) + ")"
+            )
     finally:
-        try:
+        with run_metrics.stage("finish_daily_run"):
             finish_daily_run(dailyrun_id, status, started_at, error_message)
-            logging.info("Daily pipeline completed with status %s.", status.value)
-        finally:
-            # Last database step: move every write from app.db-wal into app.db,
-            # since the workflow uploads only app.db
-            checkpoint_db()
+
+    logging.info("Daily pipeline completed with status %s.", status.value)
+    return status
+
+
+def main():
+    """Run the full daily pipeline: fetch, filter, summarize, and publish."""
+    run_metrics = runMetrics()
+    run_metrics.populate_llm_metrics(LLM_FUNCTION_NAMES)
+
+    try:
+        with run_metrics.timer():
+            status = _run_pipeline(datetime.datetime.now(), run_metrics)
+    finally:
+        # Last database step: move every write from app.db-wal into app.db,
+        # since the workflow uploads only app.db
+        checkpoint_db()
+        run_metrics.print_summary()
 
     # non-zero exit so cron/supercronic and Docker report the run as failed
     if status is StatusEnum.FAILED:

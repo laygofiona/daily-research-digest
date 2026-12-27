@@ -76,6 +76,37 @@ def get_papers(dailyrun_id):
     return [dict(p) for p in papers_processed]
 
 
+def drop_unsummarized_papers(dailyrun_id):
+    """Remove the run's papers that have no complete summary, so nothing uses them.
+
+    They are deleted from the papers table (a later run can then pick them again)
+    and from the run's papers_ids (which the newsletter and podcast read).
+    Returns (dropped_ids, kept_ids). Raises sqlite3.Error if the database fails.
+    """
+    dropped, kept = [], []
+    # a paper matched under several categories can be listed twice: count it once
+    papers = {p["arxiv_id"]: p for p in get_papers(dailyrun_id)}
+    for arxiv_id, paper in papers.items():
+        complete = paper["ai_summary"] and paper["ai_why_relevant"]
+        (kept if complete else dropped).append(arxiv_id)
+
+    if dropped:
+        conn = get_connection()
+        try:
+            # one transaction: both changes are saved, or neither is
+            with conn:
+                conn.executemany(
+                    "DELETE FROM papers WHERE arxiv_id = ?", [(i,) for i in dropped]
+                )
+                conn.execute(
+                    "UPDATE dailyRun SET papers_ids = ? WHERE id = ?",
+                    (json.dumps(kept), dailyrun_id),
+                )
+        finally:
+            conn.close()
+    return dropped, kept
+
+
 def get_id(id_type: str, dailyrun_id):
     """Return the newsletter_id or podcast_id column value for a dailyrun."""
     if id_type == "newsletter":

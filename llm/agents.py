@@ -16,7 +16,6 @@ from dotenv import load_dotenv
 from pydantic_ai import Agent
 from pypdf import PdfReader
 
-from llm.config import get_model
 from pipeline.database import get_connection, save_to_db, update_row_db
 from pipeline.errors import StageError
 from pipeline.logging_config import configure_logging, describe_error
@@ -33,6 +32,7 @@ from pipeline.models import (
     StatusEnum,
 )
 from pipeline.utils import generate_time_id, get_papers
+from llm.config import get_model
 
 # load environment variables
 load_dotenv()
@@ -57,6 +57,20 @@ def _run_agent(agent, *args, **kwargs):
     return agent.run_sync(*args, **kwargs)
 
 
+def _run_agent_with_metrics(llm_metric, agent, *args, **kwargs):
+    """Call _run_agent, adding the call's time, tokens and cost to llm_metric.
+
+    llm_metric is updated in place, so it keeps what was recorded even if the calling
+    step fails later. None means the caller doesn't want metrics.
+    """
+    if llm_metric is None:
+        return _run_agent(agent, *args, **kwargs)
+    with llm_metric.timer():
+        result = _run_agent(agent, *args, **kwargs)
+    llm_metric.record_usage(result.usage, get_model())
+    return result
+
+
 def _extract_pdf_text_from_url(url: str) -> str:
     """Download a PDF from url and return its concatenated page text."""
     # wraps bytes in a binary stream so PdfReader can read it as a file-like object
@@ -68,7 +82,11 @@ def _extract_pdf_text_from_url(url: str) -> str:
 
 
 def _get_new_papers(papers):
-    """Return only the papers not already present in the papers table."""
+    """Return only the papers that have not been summarized in an earlier run.
+
+    A paper is saved when it is selected, before it is summarized, so a run that
+    was interrupted can leave one without an ai_summary; it can be picked again.
+    """
     conn = None
     cursor = None
     try:
@@ -84,10 +102,20 @@ def _get_new_papers(papers):
     new_papers = []
     for paper in papers:
         try:
+            # check if the paper with the same arxiv_id is already in the database
+            # and check if it has an ai_summary
+            # take a paper from the db that has the same arxiv_id
+            # and an populated or valid ai_summary
             cursor.execute(
-                "SELECT * FROM papers WHERE arxiv_id = ?", (str(paper.arxiv_id),)
+                "SELECT 1 FROM papers WHERE arxiv_id = ? "
+                "AND ai_summary IS NOT NULL AND ai_summary != '' "
+                "AND ai_why_relevant IS NOT NULL AND ai_why_relevant != ''",
+                (str(paper.arxiv_id),),
             )
-            # if there is no result, paper does not exist in the database yet
+            # no result: the paper is not in the database yet, or has no summary
+            # if we do not have a complete paper, then analyze
+            # if we do not have a paper with the same id that already has a summary
+            # and why relevant section, then we need to analyse it
             if not cursor.fetchone():
                 new_papers.append(paper)
         except sqlite3.Error as e:
@@ -127,7 +155,9 @@ def _filter_by_keywords(papers, keywords):
     return matched_papers
 
 
-def _select_top_papers(papers, papers_per_digest, user_intention, keywords):
+def _select_top_papers(
+    papers, papers_per_digest, user_intention, keywords, llm_metric=None
+):
     """Rank papers by relevance to user_intention and return the top N with their IDs (arxiv_id)."""
     # structured LLM call with judgement on relevance to user intention and keywords
     if len(papers) <= papers_per_digest:
@@ -167,7 +197,8 @@ def _select_top_papers(papers, papers_per_digest, user_intention, keywords):
         time.sleep(WAIT_SECONDS)
         # pass context so Pydantic's validator knows the dynamic limit
         # execute agent loop
-        result = _run_agent(
+        result = _run_agent_with_metrics(
+            llm_metric,
             agent,
             f"User Query: {user_prompt}\n\n"
             f"Candidate Papers:\n{[p.model_dump() for p in papers]}",
@@ -225,22 +256,24 @@ class LLMClient:
     """Namespace for the LLM-driven steps of the pipeline."""
 
     @staticmethod
-    def filter_papers(papers, keywords, papers_per_digest, user_intention):
+    def filter_papers(
+        papers, keywords, papers_per_digest, user_intention, llm_metric=None
+    ):
         """Filter papers down to the top papers_per_digest relevant to user_intention."""
-        # get new papers not already in the database
+        # get papers not already summarized in an earlier run
         new_papers = _get_new_papers(papers)
         # filter new papers by keywords in abstract
         matched_papers = _filter_by_keywords(new_papers, keywords)
         # only select the top papers_per_digest most relevant to user_intention
         # uses an LLM agent to rank papers and return the top N with their IDs (arxiv_id)
         top_papers, selected_ids = _select_top_papers(
-            matched_papers, papers_per_digest, user_intention, keywords
+            matched_papers, papers_per_digest, user_intention, keywords, llm_metric
         )
         # return dailyRun ID after saving the selected papers and creating the dailyRun row
         return _save_filtered_run(top_papers, selected_ids)
 
     @staticmethod
-    def summarize_papers(dailyrun_id, user_intention, tone):
+    def summarize_papers(dailyrun_id, user_intention, tone, llm_metric=None):
         """Summarize the papers selected for dailyrun_id, writing ai_summary/ai_why_relevant
         back to the DB.
 
@@ -291,7 +324,8 @@ class LLMClient:
                 # Summarize the paper using OpenAI API via Pydantic AI
                 # LLM writes short summary per selected paper, saves to ai_summary column
                 # and ai_why_relevant column
-                result = _run_agent(
+                result = _run_agent_with_metrics(
+                    llm_metric,
                     agent,
                     f"Student Intention: {user_intention}\n\n"
                     f"Here is the full text of the paper:\n\n{pdf_text}\n\n"
@@ -341,7 +375,7 @@ class LLMClient:
         return failed_count
 
     @staticmethod
-    def generate_newsletter_content(dailyrun_id, tone, user_intention):
+    def generate_newsletter_content(dailyrun_id, tone, user_intention, llm_metric=None):
         """Generate the newsletter title/intro body and save it to the newsletter table."""
         # simple LLM call
         # get papers associated with dailyrun_id
@@ -379,7 +413,8 @@ class LLMClient:
         title = None
         body = None
         try:
-            result = _run_agent(
+            result = _run_agent_with_metrics(
+                llm_metric,
                 agent,
                 f"Here are the papers to summarize:\n{json.dumps(formatted_papers, indent=2)}\n\n"
                 "Write a clear, captivating intro body under 150 words.",
@@ -441,7 +476,7 @@ class LLMClient:
             )
 
     @staticmethod
-    def generate_podcast_script(dailyrun_id, tone, user_intention):
+    def generate_podcast_script(dailyrun_id, tone, user_intention, llm_metric=None):
         """Generate the podcast script/title/description and save it to the DB."""
         # simple LLM call
         # Generate podcast script using OpenAI API via Pydantic AI
@@ -488,7 +523,8 @@ class LLMClient:
         body = None
         description = None
         try:
-            result = _run_agent(
+            result = _run_agent_with_metrics(
+                llm_metric,
                 agent,
                 f"Here are the papers to summarize:\n{json.dumps(formatted_papers, indent=2)}\n\n"
                 "Write a clear, captivating podcast script under 800 words, title, and a "
